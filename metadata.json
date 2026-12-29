@@ -1,0 +1,6 @@
+{
+  "name": "CineSilk Player",
+  "description": "Flagship OLED dark video and music player with Media3 playback, real-time Soft-to-Soft Earbuds & Crystal Dialogue DSP audio engine, subtitles, PiP, and private vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,73 @@
+package com.example
+
+import android.app.Application
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.decode.VideoFrameDecoder
+import coil.disk.DiskCache
+import com.example.audio.AmbientKnockDetector
+import com.example.audio.BluetoothAudioMonitor
+import com.example.audio.SilkAudioEngine
+import com.example.audio.SpatialAudioController
+import com.example.data.backup.BackupManager
+import com.example.data.db.CineSilkDatabase
+import com.example.data.media.MediaStoreScanner
+import com.example.data.prefs.UserPreferencesRepository
+import com.example.data.vault.VaultManager
+import com.example.player.AudioDelayProcessor
+import com.example.player.CineBeamServer
+import com.example.player.PlaybackManager
+import com.example.update.GitHubUpdateManager
+
+class AppContainer(application: Application) {
+    val database: CineSilkDatabase by lazy { CineSilkDatabase.getInstance(application) }
+    val dao by lazy { database.dao() }
+    val preferences: UserPreferencesRepository by lazy { UserPreferencesRepository(application) }
+    val mediaScanner: MediaStoreScanner by lazy { MediaStoreScanner(application) }
+    val vaultManager: VaultManager by lazy { VaultManager(application, dao) }
+    val backupManager: BackupManager by lazy { BackupManager(application, dao, preferences) }
+    val updateManager: GitHubUpdateManager by lazy { GitHubUpdateManager(application) }
+    val beamServer: CineBeamServer by lazy { CineBeamServer(application) }
+    val silkAudioEngine: SilkAudioEngine by lazy { SilkAudioEngine() }
+    val spatialController: SpatialAudioController by lazy { SpatialAudioController(application) }
+    val ambientKnockDetector: AmbientKnockDetector by lazy { AmbientKnockDetector(application) }
+    val audioDelayProcessor: AudioDelayProcessor by lazy { AudioDelayProcessor() }
+    val bluetoothMonitor: BluetoothAudioMonitor by lazy { BluetoothAudioMonitor(application) }
+    val playbackManager: PlaybackManager by lazy {
+        PlaybackManager(
+            context = application,
+            dao = dao,
+            prefs = preferences,
+            silkAudioEngine = silkAudioEngine,
+            spatialController = spatialController,
+            ambientKnockDetector = ambientKnockDetector,
+            audioDelayProcessor = audioDelayProcessor,
+            bluetoothMonitor = bluetoothMonitor
+        )
+    }
+}
+
+class CineSilkApplication : Application(), ImageLoaderFactory {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .components {
+                add(VideoFrameDecoder.Factory())
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(cacheDir.resolve("video_thumbs_cache"))
+                    .maxSizePercent(0.05)
+                    .build()
+            }
+            .crossfade(true)
+            .build()
+    }
+}
