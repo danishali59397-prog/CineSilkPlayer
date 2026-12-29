@@ -1,13 +1,20 @@
 package com.example
 
 import android.Manifest
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.drawable.Icon as AndroidIcon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import androidx.annotation.RequiresApi
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -26,10 +33,12 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -63,15 +72,19 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.BluetoothLatencyStore
 import com.example.ui.CineSilkViewModel
 import com.example.ui.components.BeamToTvDialog
 import com.example.ui.components.BluetoothSyncWizardDialog
+import com.example.ui.components.HearingCalibrationDialog
 import com.example.ui.components.MiniNowPlayingBar
 import com.example.ui.components.SettingsBottomSheet
 import com.example.ui.components.SilkAudioPanel
 import com.example.ui.components.StreamUrlDialog
 import com.example.ui.components.UpdateDetailsDialog
+import com.example.ui.components.WatchTogetherDialog
+import com.example.ui.screens.LiveTvScreen
 import com.example.ui.screens.MusicScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.VaultScreen
@@ -84,9 +97,14 @@ import com.example.ui.theme.OnAuroraCyan
 
 private const val ROUTE_VIDEOS = "videos"
 private const val ROUTE_MUSIC = "music"
+private const val ROUTE_LIVE_TV = "live_tv"
 private const val ROUTE_AUDIO = "audio"
 private const val ROUTE_VAULT = "vault"
 private const val ROUTE_PLAYER = "player"
+
+private const val ACTION_PIP_REWIND = "com.example.cinesilk.PIP_REWIND"
+private const val ACTION_PIP_TOGGLE = "com.example.cinesilk.PIP_TOGGLE"
+private const val ACTION_PIP_FORWARD = "com.example.cinesilk.PIP_FORWARD"
 
 private data class NavTab(
     val route: String,
@@ -98,6 +116,7 @@ private data class NavTab(
 private val mainTabs = listOf(
     NavTab(ROUTE_VIDEOS, R.string.nav_videos, Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary),
     NavTab(ROUTE_MUSIC, R.string.nav_music, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic),
+    NavTab(ROUTE_LIVE_TV, R.string.nav_live_tv, Icons.Rounded.LiveTv, Icons.Outlined.LiveTv),
     NavTab(ROUTE_AUDIO, R.string.nav_audio, Icons.Rounded.GraphicEq, Icons.Outlined.GraphicEq),
     NavTab(ROUTE_VAULT, R.string.nav_vault, Icons.Rounded.Lock, Icons.Outlined.Lock)
 )
@@ -107,13 +126,41 @@ class MainActivity : FragmentActivity() {
     private val viewModel: CineSilkViewModel by viewModels()
     private val isInPipState = mutableStateOf(false)
 
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_REWIND -> viewModel.seekBy(-10_000L)
+                ACTION_PIP_TOGGLE -> {
+                    viewModel.togglePlayPause()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
+                        updatePipActionsSafe(!viewModel.playbackState.value.isPlaying)
+                    }
+                }
+                ACTION_PIP_FORWARD -> viewModel.seekBy(10_000L)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingIntent(intent)
 
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_REWIND)
+            addAction(ACTION_PIP_TOGGLE)
+            addAction(ACTION_PIP_FORWARD)
+        }
+        ContextCompat.registerReceiver(this, pipReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
         setContent {
             CineSilkTheme {
+                val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+                LaunchedEffect(isInPipState.value, playbackState.isPlaying) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
+                        updatePipActionsSafe(playbackState.isPlaying)
+                    }
+                }
                 CineSilkApp(
                     viewModel = viewModel,
                     isInPipMode = isInPipState.value,
@@ -121,6 +168,14 @@ class MainActivity : FragmentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(pipReceiver)
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -144,13 +199,54 @@ class MainActivity : FragmentActivity() {
     private fun enterPipSafe() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
+                enterPictureInPictureMode(buildPipParams(viewModel.playbackState.value.isPlaying))
             } catch (_: Throwable) {
             }
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun updatePipActionsSafe(isPlaying: Boolean) {
+        try {
+            setPictureInPictureParams(buildPipParams(isPlaying))
+        } catch (_: Throwable) {
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(isPlaying: Boolean): PictureInPictureParams {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val rewindIntent = PendingIntent.getBroadcast(this, 101, Intent(ACTION_PIP_REWIND).setPackage(packageName), flags)
+        val toggleIntent = PendingIntent.getBroadcast(this, 102, Intent(ACTION_PIP_TOGGLE).setPackage(packageName), flags)
+        val forwardIntent = PendingIntent.getBroadcast(this, 103, Intent(ACTION_PIP_FORWARD).setPackage(packageName), flags)
+
+        val actions = listOf(
+            RemoteAction(
+                AndroidIcon.createWithResource(this, android.R.drawable.ic_media_rew),
+                "Back 10s",
+                "Rewind 10 seconds",
+                rewindIntent
+            ),
+            RemoteAction(
+                AndroidIcon.createWithResource(
+                    this,
+                    if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                ),
+                if (isPlaying) "Pause" else "Play",
+                if (isPlaying) "Pause playback" else "Play playback",
+                toggleIntent
+            ),
+            RemoteAction(
+                AndroidIcon.createWithResource(this, android.R.drawable.ic_media_ff),
+                "Forward 10s",
+                "Forward 10 seconds",
+                forwardIntent
+            )
+        )
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .setActions(actions)
+            .build()
     }
 }
 
@@ -189,6 +285,13 @@ private fun CineSilkApp(
     val storyboardFrames by viewModel.storyboardFrames.collectAsStateWithLifecycle()
     val isGeneratingStoryboard by viewModel.isGeneratingStoryboard.collectAsStateWithLifecycle()
     val sceneBookmarks by viewModel.currentSceneBookmarks.collectAsStateWithLifecycle()
+    val livePlaylists by viewModel.livePlaylists.collectAsStateWithLifecycle()
+    val liveChannels by viewModel.liveChannels.collectAsStateWithLifecycle()
+    val favoriteLiveUrls by viewModel.favoriteLiveUrls.collectAsStateWithLifecycle()
+    val recentLiveUrls by viewModel.recentLiveUrls.collectAsStateWithLifecycle()
+    val isLoadingLiveTv by viewModel.isLoadingLiveTv.collectAsStateWithLifecycle()
+    val bassHapticsStatus by viewModel.bassHapticsStatus.collectAsStateWithLifecycle()
+    val watchTogetherState by viewModel.watchTogetherState.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val openPlayerEvent by viewModel.openPlayerEvent.collectAsStateWithLifecycle()
 
@@ -196,6 +299,9 @@ private fun CineSilkApp(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showBtSyncWizard by remember { mutableStateOf(false) }
+    var showHearingWizard by remember { mutableStateOf(false) }
+    var showWatchTogetherDialog by remember { mutableStateOf(false) }
+    var pendingBassHaptics by remember { mutableStateOf<BassHapticsIntensity?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val videoPermName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -223,6 +329,18 @@ private fun CineSilkApp(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val hapticsChoice = pendingBassHaptics
+        if (hapticsChoice != null) {
+            pendingBassHaptics = null
+            if (granted) {
+                viewModel.setBassHapticsIntensity(hapticsChoice)
+                viewModel.showMessage("4D Cinema Bass Haptics: ${hapticsChoice.label}")
+            } else {
+                viewModel.setBassHapticsIntensity(BassHapticsIntensity.OFF)
+                viewModel.showMessage("Audio permission needed for sub-bass Visualizer haptics.")
+            }
+            return@rememberLauncherForActivityResult
+        }
         if (granted) {
             viewModel.setAmbientKnockAlertEnabled(true)
             viewModel.showMessage("Ambient Knock Alert enabled (100% offline)")
@@ -241,9 +359,33 @@ private fun CineSilkApp(
             if (granted) {
                 viewModel.setAmbientKnockAlertEnabled(true)
             } else {
+                pendingBassHaptics = null
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
+    }
+
+    val onSelectBassHaptics: (BassHapticsIntensity) -> Unit = { intensity ->
+        if (intensity == BassHapticsIntensity.OFF) {
+            viewModel.setBassHapticsIntensity(BassHapticsIntensity.OFF)
+        } else {
+            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                viewModel.setBassHapticsIntensity(intensity)
+            } else {
+                pendingBassHaptics = intensity
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    val m3uPlaylistPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importLocalM3uPlaylist(uri)
+    }
+
+    val lrcLyricsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.loadExternalLyrics(uri)
     }
 
     val openMediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -433,7 +575,30 @@ private fun CineSilkApp(
                                 launchSingleTop = true
                                 restoreState = true
                             }
-                        }
+                        },
+                        artworkUri = playbackState.artworkUri,
+                        lyricLines = playbackState.lyricLines,
+                        activeLyricIndex = playbackState.activeLyricIndex,
+                        crossfadeSeconds = playerPrefs.crossfadeSeconds,
+                        loudnessNormEnabled = playerPrefs.loudnessNormalizationEnabled,
+                        onSeekTo = viewModel::seekTo,
+                        onPickLrcFile = { lrcLyricsPicker.launch(arrayOf("*/*")) }
+                    )
+                }
+
+                composable(ROUTE_LIVE_TV) {
+                    LiveTvScreen(
+                        playlists = livePlaylists,
+                        channels = liveChannels,
+                        favoriteUrls = favoriteLiveUrls,
+                        recentUrls = recentLiveUrls,
+                        isLoading = isLoadingLiveTv,
+                        onAddPlaylistUrl = viewModel::addLivePlaylistUrl,
+                        onImportLocalPlaylist = { m3uPlaylistPicker.launch(arrayOf("*/*")) },
+                        onRefreshPlaylists = viewModel::refreshLivePlaylists,
+                        onDeletePlaylist = viewModel::deleteLivePlaylist,
+                        onToggleFavorite = viewModel::toggleLiveChannelFavorite,
+                        onPlayChannel = viewModel::playLiveChannel
                     )
                 }
 
@@ -454,6 +619,12 @@ private fun CineSilkApp(
                         onOpenBtSyncWizard = { showBtSyncWizard = true },
                         ambientKnockEnabled = playerPrefs.ambientKnockAlertEnabled,
                         onToggleAmbientKnock = onToggleKnockAlert,
+                        adaptSoundEnabled = playerPrefs.adaptSoundEnabled,
+                        onToggleAdaptSound = viewModel::setAdaptSoundEnabled,
+                        onOpenHearingWizard = { showHearingWizard = true },
+                        bassHapticsIntensity = playerPrefs.bassHapticsIntensity,
+                        bassHapticsStatus = bassHapticsStatus,
+                        onSelectBassHaptics = onSelectBassHaptics,
                         showHeroBanner = true,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                     )
@@ -533,6 +704,14 @@ private fun CineSilkApp(
                         onToggleSpatializer = viewModel::setSpatializerEnabled,
                         onToggleAmbientKnock = onToggleKnockAlert,
                         onOpenBtSyncWizard = { showBtSyncWizard = true },
+                        onToggleAdaptSound = viewModel::setAdaptSoundEnabled,
+                        onOpenHearingWizard = { showHearingWizard = true },
+                        bassHapticsStatus = bassHapticsStatus,
+                        onSelectBassHaptics = onSelectBassHaptics,
+                        onToggleSkipSilence = viewModel::setSkipSilenceEnabled,
+                        onSavePictureGradingCsv = viewModel::setPictureGradingCsv,
+                        watchTogetherState = watchTogetherState,
+                        onOpenWatchTogether = { showWatchTogetherDialog = true },
                         onShowMessage = viewModel::showMessage
                     )
                 }
@@ -559,6 +738,11 @@ private fun CineSilkApp(
             onToggleSpatializer = viewModel::setSpatializerEnabled,
             onToggleMatchFrameRate = viewModel::setMatchFrameRateEnabled,
             onToggleKnockAlert = onToggleKnockAlert,
+            onToggleAutoMatchSubtitles = viewModel::setAutoMatchSubtitles,
+            onToggleLoudnessNorm = viewModel::setLoudnessNormalizationEnabled,
+            onSelectCrossfadeSeconds = viewModel::setCrossfadeSeconds,
+            onSetDoubleTapSeconds = viewModel::setDoubleTapSeconds,
+            onSetHoldSpeedMultiplier = viewModel::setHoldSpeedMultiplier,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -592,6 +776,24 @@ private fun CineSilkApp(
             initialOffsetMs = currentOffset,
             onSaveOffset = { offset -> viewModel.saveBluetoothLatencyOffset(audioRoute.deviceName, offset) },
             onDismiss = { showBtSyncWizard = false }
+        )
+    }
+
+    if (showHearingWizard) {
+        HearingCalibrationDialog(
+            deviceName = audioRoute.deviceName,
+            onSaveProfile = viewModel::saveHearingProfile,
+            onDismiss = { showHearingWizard = false }
+        )
+    }
+
+    if (showWatchTogetherDialog) {
+        WatchTogetherDialog(
+            state = watchTogetherState,
+            onHostParty = viewModel::hostWatchTogether,
+            onJoinParty = viewModel::joinWatchTogether,
+            onLeaveParty = viewModel::leaveWatchTogether,
+            onDismiss = { showWatchTogetherDialog = false }
         )
     }
 }

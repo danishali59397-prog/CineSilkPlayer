@@ -34,9 +34,24 @@ class SilkAudioEngine {
     private var fallbackBassBoost: BassBoost? = null
 
     private var lastConfig: SilkDspConfig = SilkDspConfig()
+    private var adaptSoundProfile: HearingProfile? = null
+    private var loudnessNormalizationEnabled: Boolean = false
 
     private val _status = MutableStateFlow(SilkEngineStatus())
     val status: StateFlow<SilkEngineStatus> = _status.asStateFlow()
+
+    @Synchronized
+    fun setAdaptSoundProfile(profile: HearingProfile?) {
+        adaptSoundProfile = profile?.takeUnless { it.isNeutral }
+        applyConfig(lastConfig)
+    }
+
+    @Synchronized
+    fun setLoudnessNormalization(enabled: Boolean) {
+        if (loudnessNormalizationEnabled == enabled) return
+        loudnessNormalizationEnabled = enabled
+        applyConfig(lastConfig)
+    }
 
     @Synchronized
     fun attachToSession(audioSessionId: Int, config: SilkDspConfig = lastConfig) {
@@ -126,50 +141,71 @@ class SilkAudioEngine {
     private fun applyDynamicsProcessing(dp: DynamicsProcessing, params: ComputedDspParameters) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
 
-        // Completely bypass when Normal untouched so original audio passes through cleanly
-        dp.enabled = !params.bypass
-        dp.setInputGainAllChannelsTo(if (params.bypass) 0f else params.inputGainDb)
+        val hearing = adaptSoundProfile
+        val normActive = loudnessNormalizationEnabled
+        val active = !params.bypass || hearing != null || normActive
 
-        val preEq = DynamicsProcessing.Eq(true, !params.bypass, EQ_BAND_COUNT)
-        val postEq = DynamicsProcessing.Eq(true, !params.bypass, EQ_BAND_COUNT)
+        // Completely bypass when Normal untouched and neither Adapt Sound nor Loudness Norm is enabled
+        dp.enabled = active
+        val baseInputGain = if (params.bypass) 0f else params.inputGainDb
+        val normTrim = if (normActive) 1.5f else 0f
+        val leftBalanceDb = if (hearing != null && hearing.balanceOffset < 0f) (-hearing.balanceOffset * 6f) else 0f
+        val rightBalanceDb = if (hearing != null && hearing.balanceOffset > 0f) (hearing.balanceOffset * 6f) else 0f
+        dp.setInputGainbyChannel(0, (baseInputGain + normTrim + leftBalanceDb).coerceIn(-6f, 10f))
+        dp.setInputGainbyChannel(1, (baseInputGain + normTrim + rightBalanceDb).coerceIn(-6f, 10f))
+
+        val preEqLeft = DynamicsProcessing.Eq(true, active, EQ_BAND_COUNT)
+        val preEqRight = DynamicsProcessing.Eq(true, active, EQ_BAND_COUNT)
+        val postEqLeft = DynamicsProcessing.Eq(true, active, EQ_BAND_COUNT)
+        val postEqRight = DynamicsProcessing.Eq(true, active, EQ_BAND_COUNT)
 
         for (i in 0 until EQ_BAND_COUNT) {
             val cutoff = PRE_EQ_CUTOFFS[i]
-            // Split gain softly across PreEQ (shaping) and PostEQ (micro polish) for musical headroom
-            val totalGain = if (params.bypass) 0f else params.bandGainsDb[i]
-            preEq.setBand(i, DynamicsProcessing.EqBand(!params.bypass, cutoff, totalGain * 0.65f))
-            postEq.setBand(i, DynamicsProcessing.EqBand(!params.bypass, cutoff, totalGain * 0.35f))
+            val baseGain = if (params.bypass) 0f else params.bandGainsDb[i]
+            val lGain = (baseGain + (hearing?.leftBandsDb?.getOrElse(i) { 0f } ?: 0f)).coerceIn(-12f, 12f)
+            val rGain = (baseGain + (hearing?.rightBandsDb?.getOrElse(i) { 0f } ?: 0f)).coerceIn(-12f, 12f)
+            preEqLeft.setBand(i, DynamicsProcessing.EqBand(active, cutoff, lGain * 0.65f))
+            postEqLeft.setBand(i, DynamicsProcessing.EqBand(active, cutoff, lGain * 0.35f))
+            preEqRight.setBand(i, DynamicsProcessing.EqBand(active, cutoff, rGain * 0.65f))
+            postEqRight.setBand(i, DynamicsProcessing.EqBand(active, cutoff, rGain * 0.35f))
         }
-        dp.setPreEqAllChannelsTo(preEq)
-        dp.setPostEqAllChannelsTo(postEq)
+        dp.setPreEqByChannelIndex(0, preEqLeft)
+        dp.setPreEqByChannelIndex(1, preEqRight)
+        dp.setPostEqByChannelIndex(0, postEqLeft)
+        dp.setPostEqByChannelIndex(1, postEqRight)
 
-        val mbc = DynamicsProcessing.Mbc(true, params.mbcEnabled && !params.bypass, MBC_BAND_COUNT)
+        val mbcActive = active && (params.mbcEnabled || normActive)
+        val mbc = DynamicsProcessing.Mbc(true, mbcActive, MBC_BAND_COUNT)
         for (b in 0 until MBC_BAND_COUNT) {
+            val threshold = if (normActive && params.bypass) -20f else params.mbcThresholdsDb[b]
+            val ratio = if (normActive && params.bypass) 3.0f else params.mbcRatios[b]
+            val makeup = if (normActive && params.bypass) 1.5f else (if (params.bypass) 0f else params.mbcMakeUpDb[b])
             val band = DynamicsProcessing.MbcBand(
-                params.mbcEnabled && !params.bypass,
+                mbcActive,
                 MBC_CUTOFFS[b],
                 MBC_ATTACKS_MS[b],
                 MBC_RELEASES_MS[b],
-                params.mbcRatios[b],
-                params.mbcThresholdsDb[b],
+                ratio,
+                threshold,
                 /* kneeWidth = */ 8f,
                 /* noiseGateThreshold = */ -78f,
                 /* expanderRatio = */ 1f,
                 /* preGain = */ 0f,
-                /* postGain = */ if (params.bypass) 0f else params.mbcMakeUpDb[b]
+                /* postGain = */ makeup
             )
             mbc.setBand(b, band)
         }
         dp.setMbcAllChannelsTo(mbc)
 
+        val limActive = active && (params.limiterEnabled || hearing != null || normActive)
         val limiter = DynamicsProcessing.Limiter(
             true,
-            params.limiterEnabled && !params.bypass,
+            limActive,
             /* linkGroup = */ 0,
             params.limiterAttackMs,
             params.limiterReleaseMs,
-            params.limiterRatio,
-            params.limiterThresholdDb,
+            if (normActive) maxOf(params.limiterRatio, 5.5f) else params.limiterRatio,
+            if (normActive) minOf(params.limiterThresholdDb, -2.5f) else params.limiterThresholdDb,
             params.limiterPostGainDb
         )
         dp.setLimiterAllChannelsTo(limiter)
@@ -199,18 +235,29 @@ class SilkAudioEngine {
     }
 
     private fun applyFallbackEffects(params: ComputedDspParameters) {
+        val hearing = adaptSoundProfile
+        val normActive = loudnessNormalizationEnabled
+        val active = !params.bypass || hearing != null || normActive
+        val mergedGains = FloatArray(10) { i ->
+            val base = if (params.bypass) 0f else params.bandGainsDb[i]
+            val adaptAvg = if (hearing != null) {
+                (hearing.leftBandsDb.getOrElse(i) { 0f } + hearing.rightBandsDb.getOrElse(i) { 0f }) * 0.5f
+            } else 0f
+            (base + adaptAvg).coerceIn(-12f, 12f)
+        }
+
         var anyOk = false
         try {
             fallbackEqualizer?.let { eq ->
-                eq.enabled = !params.bypass
-                if (!params.bypass) {
+                eq.enabled = active
+                if (active) {
                     val range = eq.bandLevelRange
                     val minMb = range[0].toInt()
                     val maxMb = range[1].toInt()
                     val bands = eq.numberOfBands.toInt()
                     for (bandIdx in 0 until bands) {
                         val centerHz = eq.getCenterFreq(bandIdx.toShort()) / 1000f
-                        val mappedGainDb = sampleInterpolatedGain(centerHz, params.bandGainsDb)
+                        val mappedGainDb = sampleInterpolatedGain(centerHz, mergedGains)
                         val levelMb = (mappedGainDb * 100f).roundToInt().coerceIn(minMb, maxMb).toShort()
                         eq.setBandLevel(bandIdx.toShort(), levelMb)
                     }
@@ -223,9 +270,11 @@ class SilkAudioEngine {
 
         try {
             fallbackLoudness?.let { le ->
-                val targetMb = if (params.bypass) 0 else (params.inputGainDb * 100f).roundToInt().coerceIn(0, 750)
+                val baseGainDb = if (params.bypass) 0f else params.inputGainDb
+                val totalDb = baseGainDb + if (normActive) 1.5f else 0f
+                val targetMb = if (!active) 0 else (totalDb * 100f).roundToInt().coerceIn(0, 750)
                 le.setTargetGain(targetMb)
-                le.enabled = !params.bypass && targetMb > 0
+                le.enabled = active && targetMb > 0
                 anyOk = true
             }
         } catch (t: Throwable) {
@@ -234,9 +283,9 @@ class SilkAudioEngine {
 
         try {
             fallbackBassBoost?.let { bb ->
-                val bassGain = if (params.bypass) 0f else params.bandGainsDb.take(2).average().toFloat()
+                val bassGain = if (params.bypass) 0f else mergedGains.take(2).average().toFloat()
                 val strength = ((bassGain.coerceAtLeast(0f) / 6f) * 600f).roundToInt().coerceIn(0, 650).toShort()
-                if (bb.strengthSupported && strength > 0 && !params.bypass) {
+                if (bb.strengthSupported && strength > 0 && active) {
                     bb.setStrength(strength)
                     bb.enabled = true
                 } else {
@@ -250,7 +299,7 @@ class SilkAudioEngine {
         _status.value = SilkEngineStatus(
             attachedSessionId = currentSessionId,
             backend = if (anyOk) "Classic EQ + Loudness Fallback" else "Device Safe Bypass",
-            isBypassed = params.bypass || !anyOk
+            isBypassed = !active || !anyOk
         )
     }
 

@@ -43,12 +43,18 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.player.PictureGradingConfig
+import com.example.player.PictureGradingLabPanel
 import com.example.player.SleepTimerOption
 import com.example.player.SubtitleStyleConfig
 import com.example.player.TrackOption
@@ -318,14 +324,20 @@ fun VisualAndOptionsSheet(
     sleepTimerRemainingSec: Int?,
     doubleTapSeconds: Int,
     autoNextEpisode: Boolean,
+    skipSilenceEnabled: Boolean = false,
+    pictureGrading: PictureGradingConfig = PictureGradingConfig(),
     onSelectSpeed: (Float) -> Unit,
     onSelectVisualProfile: (VisualProfile) -> Unit,
     onSelectSleepTimer: (SleepTimerOption) -> Unit,
     onSetDoubleTapSeconds: (Int) -> Unit,
     onSetAutoNextEpisode: (Boolean) -> Unit,
+    onToggleSkipSilence: (Boolean) -> Unit = {},
+    onUpdatePictureGrading: (PictureGradingConfig) -> Unit = {},
+    onSavePictureGrading: (PictureGradingConfig) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val speeds = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+    var showGradingLab by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -401,6 +413,24 @@ fun VisualAndOptionsSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    FilledTonalButton(
+                        onClick = { showGradingLab = !showGradingLab },
+                        modifier = Modifier.fillMaxWidth().testTag("toggle_grading_lab_button")
+                    ) {
+                        Text(if (showGradingLab) "Hide Custom Cinema Look" else "Open Pro Picture Grading Lab")
+                    }
+                    if (showGradingLab) {
+                        PictureGradingLabPanel(
+                            config = pictureGrading,
+                            onChange = onUpdatePictureGrading,
+                            onSave = { onSavePictureGrading(pictureGrading) },
+                            onReset = {
+                                val reset = PictureGradingConfig()
+                                onUpdatePictureGrading(reset)
+                                onSavePictureGrading(reset)
+                            }
+                        )
+                    }
                 }
             }
 
@@ -476,6 +506,26 @@ fun VisualAndOptionsSheet(
                                 checked = autoNextEpisode,
                                 onCheckedChange = onSetAutoNextEpisode,
                                 colors = SwitchDefaults.colors(checkedTrackColor = AuroraCyan, checkedThumbColor = OnAuroraCyan)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text("Skip Silence", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Ideal for lectures, podcasts & slow talks",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = skipSilenceEnabled,
+                                onCheckedChange = onToggleSkipSilence,
+                                colors = SwitchDefaults.colors(checkedTrackColor = ChampagneGold, checkedThumbColor = OnAuroraCyan),
+                                modifier = Modifier.testTag("skip_silence_toggle")
                             )
                         }
                     }

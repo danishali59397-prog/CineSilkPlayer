@@ -59,3 +59,20 @@ data class SceneBookmarkEntity(
     val thumbnailPath: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "live_playlists")
+data class LiveTvPlaylistEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val name: String,
+    val sourceUrl: String,
+    val cachedM3uContent: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "live_channel_state")
+data class LiveChannelStateEntity(
+    @PrimaryKey val streamUrl: String,
+    val title: String,
+    val isFavorite: Boolean = false,
+    val lastWatchedAt: Long = 0L
+)

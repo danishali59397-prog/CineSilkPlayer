@@ -13,9 +13,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomEqPresetEntity::class,
         VaultItemEntity::class,
         VideoProfileEntity::class,
-        SceneBookmarkEntity::class
+        SceneBookmarkEntity::class,
+        LiveTvPlaylistEntity::class,
+        LiveChannelStateEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class CineSilkDatabase : RoomDatabase() {
@@ -53,6 +55,33 @@ abstract class CineSilkDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `live_playlists` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `sourceUrl` TEXT NOT NULL,
+                        `cachedM3uContent` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `live_channel_state` (
+                        `streamUrl` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `isFavorite` INTEGER NOT NULL,
+                        `lastWatchedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`streamUrl`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: CineSilkDatabase? = null
 
@@ -63,7 +92,7 @@ abstract class CineSilkDatabase : RoomDatabase() {
                     CineSilkDatabase::class.java,
                     "cinesilk.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

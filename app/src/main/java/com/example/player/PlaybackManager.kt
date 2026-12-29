@@ -19,8 +19,11 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.example.audio.AmbientKnockDetector
 import com.example.audio.AudioOutputRoute
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsEngine
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.BluetoothAudioMonitor
 import com.example.audio.BluetoothLatencyStore
+import com.example.audio.HearingCurveCalculator
 import com.example.audio.SilkAudioEngine
 import com.example.audio.SilkDspConfig
 import com.example.audio.SilkDspCurveCalculator
@@ -52,6 +55,8 @@ class PlaybackManager(
     private val prefs: UserPreferencesRepository,
     val silkAudioEngine: SilkAudioEngine,
     val spatialController: SpatialAudioController,
+    val bassHapticsEngine: BassHapticsEngine,
+    val watchTogetherManager: WatchTogetherManager,
     val ambientKnockDetector: AmbientKnockDetector,
     val audioDelayProcessor: AudioDelayProcessor,
     val bluetoothMonitor: BluetoothAudioMonitor
@@ -76,6 +81,15 @@ class PlaybackManager(
     private var subtitleDelayMs: Int = 0
     private var spatializerEnabled: Boolean = false
     private var btLatencyMapJson: String = "{}"
+    private var adaptSoundEnabled: Boolean = false
+    private var adaptSoundEncoded: String = ""
+    private var bassHapticsIntensity: BassHapticsIntensity = BassHapticsIntensity.OFF
+    private var skipSilenceEnabled: Boolean = false
+    private var crossfadeSeconds: Int = 0
+    private var loudnessNormEnabled: Boolean = false
+    private var autoMatchSubtitles: Boolean = true
+    private var holdSpeedMultiplier: Float = 2.0f
+    private var liveReconnectAttempts: Int = 0
     private var lastSelectedAudioLang: String = ""
 
     private var progressJob: Job? = null
@@ -83,6 +97,8 @@ class PlaybackManager(
     private var nextEpisodeJob: Job? = null
     private var smartReplayJob: Job? = null
     private var knockPulseJob: Job? = null
+    private var fadeInJob: Job? = null
+    private var liveRetryJob: Job? = null
     private var lastSavedAtMs: Long = 0L
     private var previousRouteName: String? = null
     private var previousRouteWireless: Boolean? = null
@@ -91,6 +107,7 @@ class PlaybackManager(
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             silkAudioEngine.attachToSession(audioSessionId, _dspConfig.value)
             spatialController.attach(audioSessionId, spatializerEnabled)
+            bassHapticsEngine.configure(audioSessionId, bassHapticsIntensity)
             _uiState.update { it.copy(audioSessionId = audioSessionId) }
         }
 
@@ -102,10 +119,16 @@ class PlaybackManager(
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
+                liveReconnectAttempts = 0
                 startProgressLoop()
             } else {
                 saveCurrentProgress()
             }
+            watchTogetherManager.sendLocalAction(
+                if (isPlaying) WatchSyncAction.PLAY else WatchSyncAction.PAUSE,
+                player?.currentPosition ?: _uiState.value.currentPositionMs,
+                isPlaying
+            )
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -144,9 +167,24 @@ class PlaybackManager(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val media = currentMedia
+            if (media != null && media.isStream && liveReconnectAttempts < 3) {
+                liveReconnectAttempts++
+                val attempt = liveReconnectAttempts
+                _uiState.update { it.copy(isBuffering = true, liveReconnectAttempt = attempt, errorMessage = null) }
+                liveRetryJob?.cancel()
+                liveRetryJob = scope.launch {
+                    delay(1800L * attempt)
+                    val p = player ?: return@launch
+                    p.prepare()
+                    p.playWhenReady = true
+                }
+                return
+            }
             _uiState.update {
                 it.copy(
                     isBuffering = false,
+                    liveReconnectAttempt = 0,
                     errorMessage = "Playback error: ${error.errorCodeName.replace('_', ' ').lowercase().replaceFirstChar { c -> c.uppercase() }}"
                 )
             }
@@ -167,7 +205,24 @@ class PlaybackManager(
                 subtitleDelayMs = p.subtitleStyle.delayMs
                 spatializerEnabled = p.spatializerEnabled
                 btLatencyMapJson = p.btLatencyMapJson
+                adaptSoundEnabled = p.adaptSoundEnabled
+                adaptSoundEncoded = p.adaptSoundProfilesEncoded
+                bassHapticsIntensity = p.bassHapticsIntensity
+                skipSilenceEnabled = p.skipSilenceEnabled
+                crossfadeSeconds = p.crossfadeSeconds
+                loudnessNormEnabled = p.loudnessNormalizationEnabled
+                autoMatchSubtitles = p.autoMatchSubtitles
+                holdSpeedMultiplier = p.holdSpeedMultiplier
+
                 spatialController.setEnabled(p.spatializerEnabled)
+                silkAudioEngine.setLoudnessNormalization(p.loudnessNormalizationEnabled)
+                applyAdaptSoundForRoute(bluetoothMonitor.currentRoute.value)
+                player?.skipSilenceEnabled = p.skipSilenceEnabled
+                val sid = _uiState.value.audioSessionId
+                if (sid > 0) {
+                    bassHapticsEngine.configure(sid, p.bassHapticsIntensity)
+                }
+
                 if (p.ambientKnockAlertEnabled && ambientKnockDetector.hasMicPermission()) {
                     ambientKnockDetector.start()
                 } else {
@@ -184,6 +239,49 @@ class PlaybackManager(
         scope.launch {
             ambientKnockDetector.knockEvents.collect {
                 triggerKnockAlertPulse()
+            }
+        }
+        scope.launch {
+            watchTogetherManager.incomingPackets.collect { pkt ->
+                handleWatchTogetherPacket(pkt)
+            }
+        }
+    }
+
+    private fun applyAdaptSoundForRoute(route: AudioOutputRoute) {
+        if (!adaptSoundEnabled) {
+            silkAudioEngine.setAdaptSoundProfile(null)
+            return
+        }
+        val map = HearingCurveCalculator.decodeMap(adaptSoundEncoded)
+        val matched = map[route.deviceName] ?: map.values.firstOrNull()
+        silkAudioEngine.setAdaptSoundProfile(matched)
+    }
+
+    private fun handleWatchTogetherPacket(pkt: WatchSyncPacket) {
+        val p = player ?: return
+        when (pkt.action) {
+            WatchSyncAction.PLAY -> {
+                if (watchTogetherManager.shouldApplyDriftCorrection(p.currentPosition, pkt.positionMs)) {
+                    p.seekTo(pkt.positionMs.coerceAtLeast(0L))
+                }
+                if (!p.isPlaying) p.play()
+            }
+            WatchSyncAction.PAUSE -> {
+                if (p.isPlaying) p.pause()
+                if (watchTogetherManager.shouldApplyDriftCorrection(p.currentPosition, pkt.positionMs)) {
+                    p.seekTo(pkt.positionMs.coerceAtLeast(0L))
+                }
+            }
+            WatchSyncAction.SEEK -> {
+                p.seekTo(pkt.positionMs.coerceAtLeast(0L))
+            }
+            WatchSyncAction.HEARTBEAT_POSITION -> {
+                if (pkt.isPlaying && !p.isPlaying && pkt.positionMs > 0L) p.play()
+                else if (!pkt.isPlaying && p.isPlaying && pkt.positionMs > 0L) p.pause()
+                if (pkt.positionMs > 0L && watchTogetherManager.shouldApplyDriftCorrection(p.currentPosition, pkt.positionMs)) {
+                    p.seekTo(pkt.positionMs.coerceAtLeast(0L))
+                }
             }
         }
     }
@@ -210,6 +308,8 @@ class PlaybackManager(
         val prevName = previousRouteName
         previousRouteWireless = route.isWirelessOrHeadphones
         previousRouteName = route.deviceName
+
+        applyAdaptSoundForRoute(route)
 
         // Apply saved per-Bluetooth device lip-sync offset whenever those earbuds connect
         if (route.isBluetoothEarbuds && route.deviceName != prevName) {
@@ -259,9 +359,11 @@ class PlaybackManager(
         _playerRef.value = exoPlayer
 
         val sid = exoPlayer.audioSessionId
+        exoPlayer.skipSilenceEnabled = skipSilenceEnabled
         if (sid > 0) {
             silkAudioEngine.attachToSession(sid, _dspConfig.value)
             spatialController.attach(sid, spatializerEnabled)
+            bassHapticsEngine.configure(sid, bassHapticsIntensity)
         }
         _uiState.update { it.copy(audioSessionId = sid) }
 
@@ -325,11 +427,18 @@ class PlaybackManager(
 
         val nextItem = currentQueue.getOrNull(currentQueueIndex + 1)
 
+        liveReconnectAttempts = 0
+        liveRetryJob?.cancel()
+        fadeInJob?.cancel()
+
         // Ensure video track is re-enabled cleanly for a new video
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
             .build()
-        p.volume = 1.0f
+        p.skipSilenceEnabled = skipSilenceEnabled
+
+        val doCrossfadeIn = !media.isVideo && crossfadeSeconds > 0
+        p.volume = if (doCrossfadeIn) 0.1f else 1.0f
 
         _uiState.update {
             it.copy(
@@ -355,12 +464,47 @@ class PlaybackManager(
                 isSmartReplayActive = false,
                 sleepFadeDimmerAlpha = 0f,
                 chapters = emptyList(),
+                lyricLines = emptyList(),
+                activeLyricIndex = -1,
+                artworkUri = media.artworkUri?.toString(),
+                liveReconnectAttempt = 0,
                 hasNextInQueue = currentQueueIndex < currentQueue.lastIndex,
                 hasPrevInQueue = currentQueueIndex > 0,
                 nextEpisodeTitle = nextItem?.title,
                 nextEpisodeCountdownSec = null,
                 errorMessage = null
             )
+        }
+
+        if (doCrossfadeIn) {
+            fadeInJob = scope.launch {
+                val steps = 12
+                val stepMs = ((crossfadeSeconds * 1000L) / steps).coerceAtLeast(80L)
+                for (i in 1..steps) {
+                    p.volume = (i / steps.toFloat()).coerceIn(0.1f, 1.0f)
+                    delay(stepMs)
+                }
+            }
+        }
+
+        // Auto-match sidecar .lrc lyrics for audio tracks
+        if (!media.isVideo && !media.isStream) {
+            scope.launch {
+                val lrc = LrcLyricsParser.findSidecarLyrics(media.uri)
+                if (lrc.isNotEmpty() && _uiState.value.mediaUri == media.uri.toString()) {
+                    _uiState.update { it.copy(lyricLines = lrc) }
+                }
+            }
+        }
+
+        // Smart auto-match sidecar .srt / .vtt subtitles for local videos
+        if (media.isVideo && !media.isStream && autoMatchSubtitles) {
+            scope.launch {
+                val matched = SubtitleAutoMatcher.findMatchingSubtitleUri(media.uri, media.title)
+                if (matched != null && _uiState.value.mediaUri == media.uri.toString() && _uiState.value.externalSubtitleCues.isEmpty()) {
+                    loadExternalSubtitle(matched.first, isSecondary = false)
+                }
+            }
         }
 
         scope.launch {
@@ -448,6 +592,7 @@ class PlaybackManager(
         p.seekTo(target)
         _uiState.update { it.copy(currentPositionMs = target, isEnded = false) }
         updateActiveCues(target)
+        watchTogetherManager.sendLocalAction(WatchSyncAction.SEEK, target, p.isPlaying)
     }
 
     fun seekBy(deltaMs: Long) {
@@ -560,7 +705,7 @@ class PlaybackManager(
         val p = player ?: return
         if (_uiState.value.isHolding2x) return
         normalSpeedBeforeHold = _uiState.value.playbackSpeed
-        p.setPlaybackSpeed(2.0f)
+        p.setPlaybackSpeed(holdSpeedMultiplier)
         _uiState.update { it.copy(isHolding2x = true) }
     }
 
@@ -696,6 +841,22 @@ class PlaybackManager(
         }
     }
 
+    fun loadExternalLyrics(uri: Uri) {
+        scope.launch {
+            val lines = LrcLyricsParser.loadFromUri(context, uri)
+            if (lines.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        lyricLines = lines,
+                        activeLyricIndex = LrcLyricsParser.findActiveLineIndex(lines, it.currentPositionMs)
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(errorMessage = "Could not load .lrc lyrics file.") }
+            }
+        }
+    }
+
     fun clearError() {
         _uiState.update { it.copy(errorMessage = null) }
     }
@@ -796,6 +957,20 @@ class PlaybackManager(
                     p.seekTo(a)
                 }
 
+                // Smooth Track Crossfade fade-out for audio tracks
+                if (!_uiState.value.isVideo && crossfadeSeconds > 0 && dur > 0L && p.isPlaying) {
+                    val remainingMs = dur - pos
+                    val crossMs = crossfadeSeconds * 1000L
+                    if (remainingMs in 1..crossMs) {
+                        val fadeRatio = (remainingMs.toFloat() / crossMs.toFloat()).coerceIn(0.08f, 1f)
+                        p.volume = fadeRatio
+                        if (remainingMs < 320L && currentQueueIndex < currentQueue.lastIndex) {
+                            playNext()
+                            break
+                        }
+                    }
+                }
+
                 _uiState.update {
                     it.copy(
                         currentPositionMs = pos,
@@ -826,9 +1001,14 @@ class PlaybackManager(
         } else {
             ""
         }
-        if (primary != state.activeCueText || secondary != state.activeSecondaryCueText) {
+        val lyricIdx = if (state.lyricLines.isNotEmpty()) {
+            LrcLyricsParser.findActiveLineIndex(state.lyricLines, positionMs)
+        } else {
+            -1
+        }
+        if (primary != state.activeCueText || secondary != state.activeSecondaryCueText || lyricIdx != state.activeLyricIndex) {
             _uiState.update {
-                it.copy(activeCueText = primary, activeSecondaryCueText = secondary)
+                it.copy(activeCueText = primary, activeSecondaryCueText = secondary, activeLyricIndex = lyricIdx)
             }
         }
     }

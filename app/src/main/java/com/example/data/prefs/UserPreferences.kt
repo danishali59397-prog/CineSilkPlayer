@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.SilkDspConfig
 import com.example.data.media.VideoSortMode
 import com.example.player.AspectRatioMode
@@ -34,7 +35,16 @@ data class PlayerPreferences(
     val matchFrameRateEnabled: Boolean = false,
     val btLatencyMapJson: String = "{}",
     val customGithubRepo: String = "",
-    val videoSortMode: VideoSortMode = VideoSortMode.NEWEST
+    val videoSortMode: VideoSortMode = VideoSortMode.NEWEST,
+    val adaptSoundEnabled: Boolean = false,
+    val adaptSoundProfilesEncoded: String = "",
+    val bassHapticsIntensity: BassHapticsIntensity = BassHapticsIntensity.OFF,
+    val skipSilenceEnabled: Boolean = false,
+    val crossfadeSeconds: Int = 0,
+    val loudnessNormalizationEnabled: Boolean = false,
+    val autoMatchSubtitles: Boolean = true,
+    val pictureGradingCsv: String = "1.00,1.00,0.00,0.0,0.00",
+    val holdSpeedMultiplier: Float = 2.0f
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -71,6 +81,15 @@ class UserPreferencesRepository(private val context: Context) {
         val BT_LATENCY_MAP_JSON = stringPreferencesKey("bt_latency_map_json")
         val CUSTOM_GITHUB_REPO = stringPreferencesKey("custom_github_repo")
         val VIDEO_SORT_MODE = stringPreferencesKey("video_sort_mode")
+        val ADAPT_SOUND_ENABLED = booleanPreferencesKey("adapt_sound_enabled")
+        val ADAPT_SOUND_PROFILES = stringPreferencesKey("adapt_sound_profiles")
+        val BASS_HAPTICS_INTENSITY = stringPreferencesKey("bass_haptics_intensity")
+        val SKIP_SILENCE_ENABLED = booleanPreferencesKey("skip_silence_enabled")
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
+        val LOUDNESS_NORM_ENABLED = booleanPreferencesKey("loudness_norm_enabled")
+        val AUTO_MATCH_SUBTITLES = booleanPreferencesKey("auto_match_subtitles")
+        val PICTURE_GRADING_CSV = stringPreferencesKey("picture_grading_csv")
+        val HOLD_SPEED_MULTIPLIER = floatPreferencesKey("hold_speed_multiplier")
     }
 
     val silkDspConfig: Flow<SilkDspConfig> = context.dataStore.data.map { p ->
@@ -119,7 +138,16 @@ class UserPreferencesRepository(private val context: Context) {
             matchFrameRateEnabled = p[Keys.MATCH_FRAME_RATE] ?: false,
             btLatencyMapJson = p[Keys.BT_LATENCY_MAP_JSON] ?: "{}",
             customGithubRepo = p[Keys.CUSTOM_GITHUB_REPO] ?: "",
-            videoSortMode = VideoSortMode.fromId(p[Keys.VIDEO_SORT_MODE] ?: VideoSortMode.NEWEST.id)
+            videoSortMode = VideoSortMode.fromId(p[Keys.VIDEO_SORT_MODE] ?: VideoSortMode.NEWEST.id),
+            adaptSoundEnabled = p[Keys.ADAPT_SOUND_ENABLED] ?: false,
+            adaptSoundProfilesEncoded = p[Keys.ADAPT_SOUND_PROFILES] ?: "",
+            bassHapticsIntensity = BassHapticsIntensity.fromId(p[Keys.BASS_HAPTICS_INTENSITY] ?: BassHapticsIntensity.OFF.id),
+            skipSilenceEnabled = p[Keys.SKIP_SILENCE_ENABLED] ?: false,
+            crossfadeSeconds = (p[Keys.CROSSFADE_SECONDS] ?: 0).coerceIn(0, 8),
+            loudnessNormalizationEnabled = p[Keys.LOUDNESS_NORM_ENABLED] ?: false,
+            autoMatchSubtitles = p[Keys.AUTO_MATCH_SUBTITLES] ?: true,
+            pictureGradingCsv = p[Keys.PICTURE_GRADING_CSV] ?: "1.00,1.00,0.00,0.0,0.00",
+            holdSpeedMultiplier = (p[Keys.HOLD_SPEED_MULTIPLIER] ?: 2.0f).coerceIn(1.5f, 3.0f)
         )
     }
 
@@ -199,5 +227,41 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun saveVideoSortMode(mode: VideoSortMode) {
         context.dataStore.edit { it[Keys.VIDEO_SORT_MODE] = mode.id }
+    }
+
+    suspend fun saveAdaptSoundEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ADAPT_SOUND_ENABLED] = enabled }
+    }
+
+    suspend fun saveAdaptSoundProfilesEncoded(encoded: String) {
+        context.dataStore.edit { it[Keys.ADAPT_SOUND_PROFILES] = encoded }
+    }
+
+    suspend fun saveBassHapticsIntensity(intensity: BassHapticsIntensity) {
+        context.dataStore.edit { it[Keys.BASS_HAPTICS_INTENSITY] = intensity.id }
+    }
+
+    suspend fun saveSkipSilenceEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SKIP_SILENCE_ENABLED] = enabled }
+    }
+
+    suspend fun saveCrossfadeSeconds(seconds: Int) {
+        context.dataStore.edit { it[Keys.CROSSFADE_SECONDS] = seconds.coerceIn(0, 8) }
+    }
+
+    suspend fun saveLoudnessNormalizationEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LOUDNESS_NORM_ENABLED] = enabled }
+    }
+
+    suspend fun saveAutoMatchSubtitles(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_MATCH_SUBTITLES] = enabled }
+    }
+
+    suspend fun savePictureGradingCsv(csv: String) {
+        context.dataStore.edit { it[Keys.PICTURE_GRADING_CSV] = csv }
+    }
+
+    suspend fun saveHoldSpeedMultiplier(speed: Float) {
+        context.dataStore.edit { it[Keys.HOLD_SPEED_MULTIPLIER] = speed.coerceIn(1.5f, 3.0f) }
     }
 }

@@ -8,12 +8,17 @@ import androidx.lifecycle.viewModelScope
 import com.example.CineSilkApplication
 import com.example.audio.AudioOutputRoute
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.BluetoothLatencyStore
+import com.example.audio.HearingCurveCalculator
+import com.example.audio.HearingProfile
 import com.example.audio.SilkDspConfig
 import com.example.audio.SilkDspCurveCalculator
 import com.example.audio.SilkEngineStatus
 import com.example.audio.SpatialStatus
 import com.example.data.db.CustomEqPresetEntity
+import com.example.data.db.LiveChannelStateEntity
+import com.example.data.db.LiveTvPlaylistEntity
 import com.example.data.db.PlaybackProgressEntity
 import com.example.data.db.SceneBookmarkEntity
 import com.example.data.db.VaultItemEntity
@@ -28,6 +33,8 @@ import com.example.data.prefs.PlayerPreferences
 import com.example.data.vault.VaultManager
 import com.example.player.AspectRatioMode
 import com.example.player.FrameTools
+import com.example.player.M3uChannel
+import com.example.player.M3uPlaylistParser
 import com.example.player.MediaClipper
 import com.example.player.PlaybackUiState
 import com.example.player.SleepTimerOption
@@ -35,6 +42,7 @@ import com.example.player.StoryboardFrame
 import com.example.player.SubtitleStyleConfig
 import com.example.player.TrackOption
 import com.example.player.VisualProfile
+import com.example.player.WatchTogetherState
 import com.example.update.RemoteReleaseInfo
 import com.example.update.UpdateUiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -62,6 +70,8 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
     private val backupManager = container.backupManager
     val updateManager = container.updateManager
     val beamServer = container.beamServer
+    val watchTogetherManager = container.watchTogetherManager
+    val bassHapticsEngine = container.bassHapticsEngine
 
     private val _rawVideos = MutableStateFlow<List<VideoItem>>(emptyList())
     private val _audioItems = MutableStateFlow<List<AudioItem>>(emptyList())
@@ -69,6 +79,9 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _isLoadingLiveTv = MutableStateFlow(false)
+    val isLoadingLiveTv: StateFlow<Boolean> = _isLoadingLiveTv.asStateFlow()
 
     private val _hasVideoPermission = MutableStateFlow(false)
     val hasVideoPermission: StateFlow<Boolean> = _hasVideoPermission.asStateFlow()
@@ -102,6 +115,8 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
     val dspConfig: StateFlow<SilkDspConfig> = playbackManager.dspConfig
     val dspStatus: StateFlow<SilkEngineStatus> = playbackManager.silkAudioEngine.status
     val spatialStatus: StateFlow<SpatialStatus> = playbackManager.spatialController.status
+    val bassHapticsStatus: StateFlow<String> = bassHapticsEngine.statusLabel
+    val watchTogetherState: StateFlow<WatchTogetherState> = watchTogetherManager.state
     val audioRoute: StateFlow<AudioOutputRoute> = playbackManager.bluetoothMonitor.currentRoute
     val updateState: StateFlow<UpdateUiState> = updateManager.state
 
@@ -166,6 +181,43 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = emptyList()
         )
+
+    // Live TV Hub flows
+    val livePlaylists: StateFlow<List<LiveTvPlaylistEntity>> = dao.observeLivePlaylists().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val liveChannelStates: StateFlow<List<LiveChannelStateEntity>> = dao.observeLiveChannelStates().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val liveChannels: StateFlow<List<M3uChannel>> = combine(livePlaylists) { (lists) ->
+        lists.flatMap { pl -> M3uPlaylistParser.parse(pl.cachedM3uContent, pl.name) }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val favoriteLiveUrls: StateFlow<Set<String>> = combine(liveChannelStates) { (states) ->
+        states.filter { it.isFavorite }.map { it.streamUrl }.toSet()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptySet()
+    )
+
+    val recentLiveUrls: StateFlow<List<String>> = combine(liveChannelStates) { (states) ->
+        states.filter { it.lastWatchedAt > 0L }.sortedByDescending { it.lastWatchedAt }.map { it.streamUrl }.take(25)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
 
     fun setPermissions(videoGranted: Boolean, audioGranted: Boolean) {
         _hasVideoPermission.value = videoGranted
@@ -392,8 +444,116 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
     fun loadExternalSubtitle(uri: Uri, isSecondary: Boolean = false) =
         playbackManager.loadExternalSubtitle(uri, isSecondary)
     fun clearSecondarySubtitle() = playbackManager.clearSecondarySubtitle()
+    fun loadExternalLyrics(uri: Uri) = playbackManager.loadExternalLyrics(uri)
     fun setSleepTimer(option: SleepTimerOption) = playbackManager.setSleepTimer(option)
     fun clearPlaybackError() = playbackManager.clearError()
+
+    // Live TV Hub actions
+    fun addLivePlaylistUrl(name: String, url: String) {
+        viewModelScope.launch {
+            _isLoadingLiveTv.value = true
+            val res = M3uPlaylistParser.fetchRemotePlaylist(url, name)
+            res.fold(
+                onSuccess = { body ->
+                    val parsed = M3uPlaylistParser.parse(body, name)
+                    if (parsed.isEmpty()) {
+                        _statusMessage.value = "Playlist loaded, but no valid stream URLs were found."
+                    } else {
+                        dao.upsertLivePlaylist(
+                            LiveTvPlaylistEntity(name = name, sourceUrl = url, cachedM3uContent = body)
+                        )
+                        _statusMessage.value = "Added \"$name\" (${parsed.size} channels)"
+                    }
+                },
+                onFailure = { err ->
+                    _statusMessage.value = "Failed to load playlist: ${err.localizedMessage}"
+                }
+            )
+            _isLoadingLiveTv.value = false
+        }
+    }
+
+    fun importLocalM3uPlaylist(uri: Uri) {
+        viewModelScope.launch {
+            _isLoadingLiveTv.value = true
+            val name = (resolveDisplayName(uri) ?: "Local Playlist").substringBeforeLast('.')
+            val raw = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { it.bufferedReader(Charsets.UTF_8).readText() }.orEmpty()
+            }.getOrDefault("")
+            val parsed = M3uPlaylistParser.parse(raw, name)
+            if (parsed.isEmpty()) {
+                _statusMessage.value = "No valid M3U/M3U8 channels found in file."
+            } else {
+                dao.upsertLivePlaylist(
+                    LiveTvPlaylistEntity(name = name, sourceUrl = uri.toString(), cachedM3uContent = raw)
+                )
+                _statusMessage.value = "Imported \"$name\" (${parsed.size} channels)"
+            }
+            _isLoadingLiveTv.value = false
+        }
+    }
+
+    fun refreshLivePlaylists() {
+        viewModelScope.launch {
+            _isLoadingLiveTv.value = true
+            val all = dao.getAllLivePlaylistsOnce()
+            all.filter { it.sourceUrl.startsWith("http") }.forEach { pl ->
+                val body = M3uPlaylistParser.fetchRemotePlaylist(pl.sourceUrl, pl.name).getOrNull()
+                if (!body.isNullOrBlank()) {
+                    dao.upsertLivePlaylist(pl.copy(cachedM3uContent = body, updatedAt = System.currentTimeMillis()))
+                }
+            }
+            _isLoadingLiveTv.value = false
+            _statusMessage.value = "Live TV playlists refreshed"
+        }
+    }
+
+    fun deleteLivePlaylist(id: Int) = viewModelScope.launch {
+        dao.deleteLivePlaylist(id)
+    }
+
+    fun toggleLiveChannelFavorite(channel: M3uChannel) = viewModelScope.launch {
+        val existing = dao.getLiveChannelState(channel.streamUrl)
+        dao.upsertLiveChannelState(
+            LiveChannelStateEntity(
+                streamUrl = channel.streamUrl,
+                title = channel.name,
+                isFavorite = !(existing?.isFavorite ?: false),
+                lastWatchedAt = existing?.lastWatchedAt ?: 0L
+            )
+        )
+    }
+
+    fun playLiveChannel(channel: M3uChannel) {
+        viewModelScope.launch {
+            val existing = dao.getLiveChannelState(channel.streamUrl)
+            dao.upsertLiveChannelState(
+                LiveChannelStateEntity(
+                    streamUrl = channel.streamUrl,
+                    title = channel.name,
+                    isFavorite = existing?.isFavorite ?: false,
+                    lastWatchedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        playStreamUrl(channel.streamUrl, channel.name)
+    }
+
+    // Watch Together (Local Wi-Fi Sync)
+    fun hostWatchTogether() {
+        val res = watchTogetherManager.startHost {
+            val st = playbackState.value
+            st.currentPositionMs to st.isPlaying
+        }
+        res.onFailure { _statusMessage.value = "Watch Party failed: ${it.localizedMessage}" }
+    }
+
+    fun joinWatchTogether(ip: String, port: Int, code: String) {
+        watchTogetherManager.joinParty(ip, port, code)
+            .onFailure { _statusMessage.value = it.localizedMessage ?: "Failed to join party" }
+    }
+
+    fun leaveWatchTogether() = watchTogetherManager.stop()
 
     // Storyboard & Scene Bookmarks
     fun loadStoryboardForCurrentVideo() {
@@ -537,6 +697,25 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
     fun setAmbientKnockAlertEnabled(enabled: Boolean) = viewModelScope.launch { prefs.saveAmbientKnockAlertEnabled(enabled) }
     fun setMatchFrameRateEnabled(enabled: Boolean) = viewModelScope.launch { prefs.saveMatchFrameRateEnabled(enabled) }
     fun setCustomGithubRepo(repo: String) = viewModelScope.launch { prefs.saveCustomGithubRepo(repo) }
+    fun setAdaptSoundEnabled(enabled: Boolean) = viewModelScope.launch { prefs.saveAdaptSoundEnabled(enabled) }
+    fun saveHearingProfile(profile: HearingProfile) = viewModelScope.launch {
+        val map = HearingCurveCalculator.decodeMap(playerPrefs.value.adaptSoundProfilesEncoded).toMutableMap()
+        map[profile.deviceName] = profile
+        prefs.saveAdaptSoundProfilesEncoded(HearingCurveCalculator.encodeMap(map))
+        prefs.saveAdaptSoundEnabled(true)
+        _statusMessage.value = "Saved Adapt Sound profile for ${profile.deviceName}"
+    }
+    fun setBassHapticsIntensity(intensity: BassHapticsIntensity) = viewModelScope.launch {
+        prefs.saveBassHapticsIntensity(intensity)
+    }
+    fun setSkipSilenceEnabled(enabled: Boolean) = viewModelScope.launch { prefs.saveSkipSilenceEnabled(enabled) }
+    fun setCrossfadeSeconds(seconds: Int) = viewModelScope.launch { prefs.saveCrossfadeSeconds(seconds) }
+    fun setLoudnessNormalizationEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefs.saveLoudnessNormalizationEnabled(enabled)
+    }
+    fun setAutoMatchSubtitles(enabled: Boolean) = viewModelScope.launch { prefs.saveAutoMatchSubtitles(enabled) }
+    fun setPictureGradingCsv(csv: String) = viewModelScope.launch { prefs.savePictureGradingCsv(csv) }
+    fun setHoldSpeedMultiplier(speed: Float) = viewModelScope.launch { prefs.saveHoldSpeedMultiplier(speed) }
 
     // Backup Export / Import
     fun exportBackup(targetUri: Uri) {

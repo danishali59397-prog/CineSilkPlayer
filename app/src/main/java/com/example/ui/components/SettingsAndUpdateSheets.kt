@@ -200,7 +200,10 @@ fun UpdateDetailsDialog(
                     color = AuroraCyan,
                     strokeWidth = 2.5.dp
                 )
-                else -> Unit
+                UpdateUiState.Idle,
+                UpdateUiState.Checking,
+                is UpdateUiState.UpToDate,
+                is UpdateUiState.Error -> Unit
             }
         },
         dismissButton = {
@@ -222,6 +225,11 @@ fun SettingsBottomSheet(
     onToggleSpatializer: (Boolean) -> Unit,
     onToggleMatchFrameRate: (Boolean) -> Unit,
     onToggleKnockAlert: (Boolean) -> Unit,
+    onToggleAutoMatchSubtitles: (Boolean) -> Unit = {},
+    onToggleLoudnessNorm: (Boolean) -> Unit = {},
+    onSelectCrossfadeSeconds: (Int) -> Unit = {},
+    onSetDoubleTapSeconds: (Int) -> Unit = {},
+    onSetHoldSpeedMultiplier: (Float) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var repoInput by remember(playerPrefs.customGithubRepo) {
@@ -328,6 +336,94 @@ fun SettingsBottomSheet(
                             accent = ChampagneGold,
                             onCheckedChange = onToggleKnockAlert
                         )
+                        SettingsToggleRow(
+                            icon = Icons.Rounded.AutoAwesome,
+                            title = "Smart Subtitle Auto-Match",
+                            subtitle = "Auto-loads matching .srt/.vtt beside video or in Download/Subtitles",
+                            checked = playerPrefs.autoMatchSubtitles,
+                            accent = AuroraCyan,
+                            onCheckedChange = onToggleAutoMatchSubtitles
+                        )
+                        SettingsToggleRow(
+                            icon = Icons.Rounded.SurroundSound,
+                            title = "Music Loudness Normalization",
+                            subtitle = "Levels quiet & loud songs smoothly via DynamicsProcessing limiter",
+                            checked = playerPrefs.loudnessNormalizationEnabled,
+                            accent = PeriwinkleGlow,
+                            onCheckedChange = onToggleLoudnessNorm
+                        )
+                    }
+                }
+            }
+
+            // Gestures & Music Crossfade
+            item {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Gestures & Music Crossfade", style = MaterialTheme.typography.titleMedium)
+
+                        Text("Double-Tap Skip Interval", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(5, 10, 15, 30).forEach { sec ->
+                                val selected = playerPrefs.doubleTapSeekSeconds == sec
+                                Surface(
+                                    onClick = { onSetDoubleTapSeconds(sec) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) AuroraCyan.copy(alpha = 0.2f) else SurfaceHigh,
+                                    border = BorderStroke(1.dp, if (selected) AuroraCyan else GlassBorder),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "${sec}s",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) AuroraCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text("Long-Press Hold Speed", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(1.5f, 2.0f, 2.5f, 3.0f).forEach { spd ->
+                                val selected = playerPrefs.holdSpeedMultiplier == spd
+                                Surface(
+                                    onClick = { onSetHoldSpeedMultiplier(spd) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) ChampagneGold.copy(alpha = 0.2f) else SurfaceHigh,
+                                    border = BorderStroke(1.dp, if (selected) ChampagneGold else GlassBorder),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = "${spd}x",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text("Music Crossfade", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(0, 2, 4, 6, 8).forEach { sec ->
+                                val selected = playerPrefs.crossfadeSeconds == sec
+                                Surface(
+                                    onClick = { onSelectCrossfadeSeconds(sec) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) PeriwinkleGlow.copy(alpha = 0.22f) else SurfaceHigh,
+                                    border = BorderStroke(1.dp, if (selected) PeriwinkleGlow else GlassBorder),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = if (sec == 0) "Off" else "${sec}s",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) PeriwinkleGlow else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

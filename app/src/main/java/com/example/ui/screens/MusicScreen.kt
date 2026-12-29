@@ -58,6 +58,23 @@ import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.OnAuroraCyan
 import com.example.ui.theme.SurfaceElevated
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import com.example.player.LyricLine
+import com.example.ui.theme.PeriwinkleGlow
 import com.example.ui.theme.SurfaceHigh
 
 @Composable
@@ -74,17 +91,61 @@ fun MusicScreen(
     onOpenAudioFile: () -> Unit,
     onToggleEarbudsSilk: () -> Unit,
     onOpenAudioTab: () -> Unit,
+    artworkUri: String? = null,
+    lyricLines: List<LyricLine> = emptyList(),
+    activeLyricIndex: Int = -1,
+    crossfadeSeconds: Int = 0,
+    loudnessNormEnabled: Boolean = false,
+    onSeekTo: (Long) -> Unit = {},
+    onPickLrcFile: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val previewVinyl = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_music_placeholder)
     } else null
+    val ambientAlpha by rememberInfiniteTransition(label = "musicBg").animateFloat(
+        initialValue = 0.22f,
+        targetValue = 0.36f,
+        animationSpec = infiniteRepeatable(tween(4500), RepeatMode.Reverse),
+        label = "bgAlpha"
+    )
+    val lyricsListState = rememberLazyListState()
+    LaunchedEffect(activeLyricIndex) {
+        if (activeLyricIndex >= 0 && activeLyricIndex < lyricLines.size) {
+            lyricsListState.animateScrollToItem((activeLyricIndex - 1).coerceAtLeast(0))
+        }
+    }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        // Apple-Music-grade animated blurred artwork ambient backdrop
+        AsyncImage(
+            model = artworkUri ?: R.drawable.img_music_placeholder,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .alpha(ambientAlpha)
+                .blur(42.dp)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xFF060A14).copy(alpha = 0.65f),
+                            Color(0xFF060A14).copy(alpha = 0.88f),
+                            Color(0xFF060A14).copy(alpha = 0.96f)
+                        )
+                    )
+                )
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -188,6 +249,70 @@ fun MusicScreen(
                                     .background(SurfaceHigh)
                             ) {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = "Open audio file")
+                            }
+                            IconButton(
+                                onClick = onPickLrcFile,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(SurfaceHigh)
+                                    .testTag("music_pick_lrc_button")
+                            ) {
+                                Icon(Icons.Rounded.Lyrics, contentDescription = "Load .lrc lyrics", tint = ChampagneGold)
+                            }
+                        }
+                        if (crossfadeSeconds > 0 || loudnessNormEnabled) {
+                            Text(
+                                text = listOfNotNull(
+                                    if (crossfadeSeconds > 0) "Crossfade ${crossfadeSeconds}s" else null,
+                                    if (loudnessNormEnabled) "Loudness Norm" else null
+                                ).joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PeriwinkleGlow
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Synchronized .LRC Lyrics Panel (tap any line to seek)
+        if (lyricLines.isNotEmpty()) {
+            item {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth().testTag("music_synced_lyrics_card"),
+                    borderColor = ChampagneGold.copy(alpha = 0.4f)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Rounded.Lyrics, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                                Text("Synced Lyrics", style = MaterialTheme.typography.titleSmall, color = ChampagneGold)
+                            }
+                            Text("Tap line to seek", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        LazyColumn(
+                            state = lyricsListState,
+                            modifier = Modifier.fillMaxWidth().height(168.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(lyricLines.size) { idx ->
+                                val line = lyricLines[idx]
+                                val isCurrent = idx == activeLyricIndex
+                                Text(
+                                    text = line.text,
+                                    style = if (isCurrent) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isCurrent) AuroraCyan else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onSeekTo(line.timestampMs) }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
                             }
                         }
                     }
@@ -332,5 +457,6 @@ fun MusicScreen(
         }
 
         item { Spacer(Modifier.height(100.dp)) }
+        }
     }
 }

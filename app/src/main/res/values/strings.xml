@@ -3,6 +3,7 @@
     <string name="tagline">Cinema-grade playback. Velvet-soft sound.</string>
     <string name="nav_videos">Videos</string>
     <string name="nav_music">Music</string>
+    <string name="nav_live_tv">Live TV</string>
     <string name="nav_audio">Silk DSP</string>
     <string name="nav_vault">Vault</string>
     <string name="action_play">Play</string>

@@ -73,4 +73,26 @@ interface CineSilkDao {
 
     @Query("DELETE FROM scene_bookmarks WHERE id = :id")
     suspend fun deleteSceneBookmark(id: Int)
+
+    // Live TV Playlists & Channel Favorites / Recents
+    @Query("SELECT * FROM live_playlists ORDER BY updatedAt DESC")
+    fun observeLivePlaylists(): Flow<List<LiveTvPlaylistEntity>>
+
+    @Query("SELECT * FROM live_playlists ORDER BY updatedAt DESC")
+    suspend fun getAllLivePlaylistsOnce(): List<LiveTvPlaylistEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLivePlaylist(playlist: LiveTvPlaylistEntity)
+
+    @Query("DELETE FROM live_playlists WHERE id = :id")
+    suspend fun deleteLivePlaylist(id: Int)
+
+    @Query("SELECT * FROM live_channel_state")
+    fun observeLiveChannelStates(): Flow<List<LiveChannelStateEntity>>
+
+    @Query("SELECT * FROM live_channel_state WHERE streamUrl = :url LIMIT 1")
+    suspend fun getLiveChannelState(url: String): LiveChannelStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLiveChannelState(state: LiveChannelStateEntity)
 }

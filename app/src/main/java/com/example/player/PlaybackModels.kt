@@ -102,6 +102,10 @@ data class PlaybackUiState(
     val isSmartReplayActive: Boolean = false,
     val ambientKnockPulse: Boolean = false,
     val chapters: List<ChapterMarker> = emptyList(),
+    val lyricLines: List<LyricLine> = emptyList(),
+    val activeLyricIndex: Int = -1,
+    val artworkUri: String? = null,
+    val liveReconnectAttempt: Int = 0,
     val errorMessage: String? = null
 ) {
     val progressFraction: Float

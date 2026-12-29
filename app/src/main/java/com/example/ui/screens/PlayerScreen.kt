@@ -2,10 +2,12 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect
+import android.net.Uri as AndroidUri
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -52,13 +54,16 @@ import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Hearing
+import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
@@ -67,6 +72,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
@@ -104,9 +110,11 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -123,6 +131,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.audio.AudioOutputRoute
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.SilkDspConfig
 import com.example.audio.SilkEngineStatus
 import com.example.audio.SpatialStatus
@@ -132,15 +141,18 @@ import com.example.data.prefs.PlayerPreferences
 import com.example.player.AmbilightPalette
 import com.example.player.AspectRatioMode
 import com.example.player.FrameTools
+import com.example.player.PictureGradingConfig
 import com.example.player.PlaybackUiState
 import com.example.player.SleepTimerOption
 import com.example.player.StoryboardFrame
 import com.example.player.SubtitleStyleConfig
 import com.example.player.TrackOption
 import com.example.player.VisualProfile
+import com.example.player.WatchTogetherState
 import com.example.ui.components.ChaptersBottomSheet
 import com.example.ui.components.ClipAndAbRepeatSheet
 import com.example.ui.components.DialogueFinderSheet
+import com.example.ui.components.NerdStatsOverlay
 import com.example.ui.components.SilkAudioPanel
 import com.example.ui.components.SilkWaveRibbon
 import com.example.ui.components.StoryboardAndBookmarksSheet
@@ -218,11 +230,20 @@ fun PlayerScreen(
     onToggleSpatializer: (Boolean) -> Unit,
     onToggleAmbientKnock: (Boolean) -> Unit,
     onOpenBtSyncWizard: () -> Unit,
+    onToggleAdaptSound: (Boolean) -> Unit = {},
+    onOpenHearingWizard: () -> Unit = {},
+    bassHapticsStatus: String = "Off",
+    onSelectBassHaptics: (BassHapticsIntensity) -> Unit = {},
+    onToggleSkipSilence: (Boolean) -> Unit = {},
+    onSavePictureGradingCsv: (String) -> Unit = {},
+    watchTogetherState: WatchTogetherState = WatchTogetherState(),
+    onOpenWatchTogether: () -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -238,8 +259,13 @@ fun PlayerScreen(
     var showStoryboardSheet by remember { mutableStateOf(false) }
     var showChaptersSheet by remember { mutableStateOf(false) }
     var showClipSheet by remember { mutableStateOf(false) }
+    var showNerdStats by remember { mutableStateOf(false) }
+    var selectedSubtitleLine by remember { mutableStateOf<String?>(null) }
     var isLandscapeForced by remember { mutableStateOf(false) }
     var pickSecondarySub by remember { mutableStateOf(false) }
+    var gradingConfig by remember(playerPrefs.pictureGradingCsv) {
+        mutableStateOf(PictureGradingConfig.decodeCsv(playerPrefs.pictureGradingCsv))
+    }
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
@@ -395,7 +421,7 @@ fun PlayerScreen(
                         AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val filter = buildVisualColorFilter(playerPrefs.visualProfile)
+                        val filter = buildVisualColorFilter(playerPrefs.visualProfile, gradingConfig)
                         pv.setRenderEffect(
                             if (filter != null) RenderEffect.createColorFilterEffect(filter) else null
                         )
@@ -477,16 +503,21 @@ fun PlayerScreen(
             }
         }
 
-        // Primary External Styled Subtitles Overlay (Bottom)
+        // Primary External Styled Subtitles Overlay (Bottom) — tap to Copy / Search / Resume
         if (state.activeCueText.isNotBlank() && !isInPipMode) {
             val subStyle = playerPrefs.subtitleStyle
-            Box(
+            Surface(
+                onClick = {
+                    val wasPlaying = state.isPlaying
+                    if (wasPlaying) onTogglePlayPause()
+                    selectedSubtitleLine = state.activeCueText
+                },
+                shape = RoundedCornerShape(10.dp),
+                color = Color.Black.copy(alpha = subStyle.bgOpacity),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 24.dp, vertical = if (controlsVisible) 164.dp else 32.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black.copy(alpha = subStyle.bgOpacity))
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .testTag("active_subtitle_overlay")
             ) {
                 Text(
                     text = state.activeCueText,
@@ -496,7 +527,8 @@ fun PlayerScreen(
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                         shadow = if (subStyle.hasShadow) Shadow(Color.Black, Offset(2f, 2f), 6f) else null
-                    )
+                    ),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                 )
             }
         }
@@ -621,6 +653,107 @@ fun PlayerScreen(
             CircularProgressIndicator(color = AuroraCyan, modifier = Modifier.align(Alignment.Center).size(48.dp))
         }
 
+        // Live Stream Auto-Reconnect Pill
+        AnimatedVisibility(
+            visible = state.liveReconnectAttempt > 0 && !isInPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 104.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = GlassSurface,
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.7f))
+            ) {
+                Text(
+                    text = "Reconnecting live stream (${state.liveReconnectAttempt}/3)…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ChampagneGold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // Interactive Tap-to-Copy Subtitle Line Pill
+        AnimatedVisibility(
+            visible = selectedSubtitleLine != null && !isInPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = if (controlsVisible) 222.dp else 94.dp)
+        ) {
+            val line = selectedSubtitleLine.orEmpty()
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = SurfaceElevated.copy(alpha = 0.96f),
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.65f)),
+                modifier = Modifier.testTag("subtitle_action_pill")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = line,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(line))
+                            onShowMessage("Copied subtitle line")
+                            selectedSubtitleLine = null
+                            if (!state.isPlaying) onTogglePlayPause()
+                        }) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = AuroraCyan, modifier = Modifier.size(16.dp))
+                            Text(" Copy", color = AuroraCyan)
+                        }
+                        TextButton(onClick = {
+                            runCatching {
+                                val searchUri = AndroidUri.parse("https://www.google.com/search?q=" + AndroidUri.encode("define $line"))
+                                context.startActivity(Intent(Intent.ACTION_VIEW, searchUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }.onFailure {
+                                onShowMessage("No browser available to search")
+                            }
+                            selectedSubtitleLine = null
+                        }) {
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                            Text(" Search", color = ChampagneGold)
+                        }
+                        TextButton(onClick = {
+                            selectedSubtitleLine = null
+                            if (!state.isPlaying) onTogglePlayPause()
+                        }) {
+                            Text("Resume", color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Translucent Stats for Nerds Diagnostic HUD
+        AnimatedVisibility(
+            visible = showNerdStats && !isInPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 12.dp, top = 66.dp)
+        ) {
+            NerdStatsOverlay(
+                player = player,
+                audioRoute = audioRoute,
+                activePreset = dspConfig.preset,
+                dspBackend = dspStatus.backend,
+                bassHapticsStatus = bassHapticsStatus,
+                onClose = { showNerdStats = false }
+            )
+        }
+
         // Ambient Knock / Call Alert visual pulse
         AnimatedVisibility(
             visible = state.ambientKnockPulse && !isInPipMode,
@@ -667,7 +800,7 @@ fun PlayerScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        if (state.isSmartReplayActive) "Smart Dialogue Boost (10s)" else "2.0x Speed",
+                        if (state.isSmartReplayActive) "Smart Dialogue Boost (10s)" else "${playerPrefs.holdSpeedMultiplier}x Speed",
                         style = MaterialTheme.typography.labelLarge,
                         color = if (state.isSmartReplayActive) ChampagneGold else AuroraCyan
                     )
@@ -891,6 +1024,24 @@ fun PlayerScreen(
                         item {
                             QuickPill(label = if (state.hasAbLoop) "A–B On" else "A–B / Clip", icon = Icons.Rounded.Repeat, active = state.hasAbLoop, onClick = { showClipSheet = true })
                         }
+                        item {
+                            QuickPill(
+                                label = if (watchTogetherState.active) "Synced • ${watchTogetherState.peerCount} Watching" else "Watch Party",
+                                icon = Icons.Rounded.Group,
+                                active = watchTogetherState.active,
+                                accent = AuroraCyan,
+                                onClick = onOpenWatchTogether
+                            )
+                        }
+                        item {
+                            QuickPill(
+                                label = "Stats",
+                                icon = Icons.Rounded.Insights,
+                                active = showNerdStats,
+                                accent = ChampagneGold,
+                                onClick = { showNerdStats = !showNerdStats }
+                            )
+                        }
                         if (state.mediaUri != null && !state.isStream) {
                             item {
                                 QuickPill(label = "Beam TV", icon = Icons.Rounded.CastConnected, active = false, onClick = {
@@ -1038,6 +1189,12 @@ fun PlayerScreen(
                 onOpenBtSyncWizard = onOpenBtSyncWizard,
                 ambientKnockEnabled = playerPrefs.ambientKnockAlertEnabled,
                 onToggleAmbientKnock = onToggleAmbientKnock,
+                adaptSoundEnabled = playerPrefs.adaptSoundEnabled,
+                onToggleAdaptSound = onToggleAdaptSound,
+                onOpenHearingWizard = onOpenHearingWizard,
+                bassHapticsIntensity = playerPrefs.bassHapticsIntensity,
+                bassHapticsStatus = bassHapticsStatus,
+                onSelectBassHaptics = onSelectBassHaptics,
                 showHeroBanner = false,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 modifier = Modifier.fillMaxHeight(0.84f)
@@ -1072,11 +1229,20 @@ fun PlayerScreen(
             sleepTimerRemainingSec = state.sleepTimerRemainingSec,
             doubleTapSeconds = playerPrefs.doubleTapSeekSeconds,
             autoNextEpisode = playerPrefs.autoNextEpisode,
+            skipSilenceEnabled = playerPrefs.skipSilenceEnabled,
+            pictureGrading = gradingConfig,
             onSelectSpeed = onSelectSpeed,
             onSelectVisualProfile = onSelectVisualProfile,
             onSelectSleepTimer = onSetSleepTimer,
             onSetDoubleTapSeconds = onSetDoubleTapSeconds,
             onSetAutoNextEpisode = onSetAutoNextEpisode,
+            onToggleSkipSilence = onToggleSkipSilence,
+            onUpdatePictureGrading = { gradingConfig = it },
+            onSavePictureGrading = {
+                gradingConfig = it
+                onSavePictureGradingCsv(it.encodeCsv())
+                onShowMessage("Saved custom cinema look")
+            },
             onDismiss = { showOptionsSheet = false }
         )
     }
@@ -1176,16 +1342,49 @@ private fun HudIconPill(icon: androidx.compose.ui.graphics.vector.ImageVector, l
     }
 }
 
-private fun buildVisualColorFilter(profile: VisualProfile): ColorMatrixColorFilter? {
-    return when (profile) {
+private fun buildVisualColorFilter(profile: VisualProfile, grading: PictureGradingConfig): ColorMatrixColorFilter? {
+    val base: ColorMatrix? = when (profile) {
         VisualProfile.NORMAL -> null
-        VisualProfile.CINEMA -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(1.06f, 0f, 0f, 0f, 4f, 0f, 1.02f, 0f, 0f, 0f, 0f, 0f, 0.96f, 0f, -4f, 0f, 0f, 0f, 1f, 0f)))
+        VisualProfile.CINEMA -> ColorMatrix(floatArrayOf(1.06f, 0f, 0f, 0f, 4f, 0f, 1.02f, 0f, 0f, 0f, 0f, 0f, 0.96f, 0f, -4f, 0f, 0f, 0f, 1f, 0f))
         VisualProfile.VIVID -> {
-            val sat = ColorMatrix().apply { setSaturation(1.28f) }
-            sat.postConcat(ColorMatrix(floatArrayOf(1.08f, 0f, 0f, 0f, -6f, 0f, 1.08f, 0f, 0f, -6f, 0f, 0f, 1.08f, 0f, -6f, 0f, 0f, 0f, 1f, 0f)))
-            ColorMatrixColorFilter(sat)
+            ColorMatrix().apply {
+                setSaturation(1.28f)
+                postConcat(ColorMatrix(floatArrayOf(1.08f, 0f, 0f, 0f, -6f, 0f, 1.08f, 0f, 0f, -6f, 0f, 0f, 1.08f, 0f, -6f, 0f, 0f, 0f, 1f, 0f)))
+            }
         }
-        VisualProfile.OLED_DEEP -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(1.14f, 0f, 0f, 0f, -14f, 0f, 1.14f, 0f, 0f, -14f, 0f, 0f, 1.14f, 0f, -14f, 0f, 0f, 0f, 1f, 0f)))
-        VisualProfile.WARM_EYE_CARE -> ColorMatrixColorFilter(ColorMatrix(floatArrayOf(1.02f, 0f, 0f, 0f, 6f, 0f, 0.96f, 0f, 0f, 2f, 0f, 0f, 0.80f, 0f, -6f, 0f, 0f, 0f, 1f, 0f)))
+        VisualProfile.OLED_DEEP -> ColorMatrix(floatArrayOf(1.14f, 0f, 0f, 0f, -14f, 0f, 1.14f, 0f, 0f, -14f, 0f, 0f, 1.14f, 0f, -14f, 0f, 0f, 0f, 1f, 0f))
+        VisualProfile.WARM_EYE_CARE -> ColorMatrix(floatArrayOf(1.02f, 0f, 0f, 0f, 6f, 0f, 0.96f, 0f, 0f, 2f, 0f, 0f, 0.80f, 0f, -6f, 0f, 0f, 0f, 1f, 0f))
+    }
+
+    val gradingMatrix: ColorMatrix? = if (grading.isNeutral) {
+        null
+    } else {
+        val c = (grading.contrast + grading.crispness * 0.18f).coerceIn(0.5f, 1.9f)
+        val b = grading.brightness + (1f - c) * 128f
+        val s = (grading.saturation + grading.crispness * 0.08f).coerceIn(0f, 2f)
+        val w = grading.warmth
+        val sr = 0.2126f * (1f - s)
+        val sg = 0.7152f * (1f - s)
+        val sb = 0.0722f * (1f - s)
+        val rGain = (1f + w * 0.45f).coerceIn(0.75f, 1.25f)
+        val bGain = (1f - w * 0.45f).coerceIn(0.75f, 1.25f)
+        ColorMatrix(
+            floatArrayOf(
+                (sr + s) * c * rGain, sg * c * rGain, sb * c * rGain, 0f, b,
+                sr * c, (sg + s) * c, sb * c, 0f, b,
+                sr * c * bGain, sg * c * bGain, (sb + s) * c * bGain, 0f, b,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+
+    return when {
+        base == null && gradingMatrix == null -> null
+        base != null && gradingMatrix != null -> {
+            base.postConcat(gradingMatrix)
+            ColorMatrixColorFilter(base)
+        }
+        base != null -> ColorMatrixColorFilter(base)
+        else -> ColorMatrixColorFilter(gradingMatrix!!)
     }
 }

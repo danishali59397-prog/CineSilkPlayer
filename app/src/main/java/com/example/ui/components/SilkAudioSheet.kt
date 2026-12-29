@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,6 +74,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.audio.AudioOutputRoute
 import com.example.audio.AudioPreset
+import com.example.audio.BassHapticsIntensity
 import com.example.audio.SILK_EQ_LABELS
 import com.example.audio.SilkDspConfig
 import com.example.audio.SilkDspCurveCalculator
@@ -111,6 +112,12 @@ fun SilkAudioPanel(
     onOpenBtSyncWizard: (() -> Unit)? = null,
     ambientKnockEnabled: Boolean = false,
     onToggleAmbientKnock: ((Boolean) -> Unit)? = null,
+    adaptSoundEnabled: Boolean = false,
+    onToggleAdaptSound: ((Boolean) -> Unit)? = null,
+    onOpenHearingWizard: (() -> Unit)? = null,
+    bassHapticsIntensity: BassHapticsIntensity = BassHapticsIntensity.OFF,
+    bassHapticsStatus: String = "Off",
+    onSelectBassHaptics: ((BassHapticsIntensity) -> Unit)? = null,
     showHeroBanner: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     modifier: Modifier = Modifier
@@ -328,7 +335,7 @@ fun SilkAudioPanel(
                         value = config.volumeBoostPercent.toFloat(),
                         range = 100f..200f,
                         accent = if (config.volumeBoostPercent > 150) ChampagneGold else AuroraCyan,
-                        icon = Icons.Rounded.VolumeUp,
+                        icon = Icons.AutoMirrored.Rounded.VolumeUp,
                         testTag = "slider_volume_boost"
                     ) { v ->
                         onUpdateConfig {
@@ -489,6 +496,94 @@ fun SilkAudioPanel(
                                 Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Bluetooth Lip-Sync Wizard (${audioRoute.deviceName})")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adapt Sound Personal Hearing Calibration & 4D Cinema Bass Haptics
+        if (onToggleAdaptSound != null || onOpenHearingWizard != null || onSelectBassHaptics != null) {
+            item {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text("Adapt Sound & 4D Bass Haptics", style = MaterialTheme.typography.titleMedium)
+
+                        if (onToggleAdaptSound != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("Adapt Sound (Personal Ear EQ)", style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = "Applies your calibrated Left/Right hearing profile per Bluetooth device",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = adaptSoundEnabled,
+                                    onCheckedChange = onToggleAdaptSound,
+                                    colors = SwitchDefaults.colors(checkedTrackColor = AuroraCyan, checkedThumbColor = OnAuroraCyan),
+                                    modifier = Modifier.testTag("adapt_sound_toggle")
+                                )
+                            }
+                        }
+
+                        if (onOpenHearingWizard != null) {
+                            FilledTonalButton(
+                                onClick = onOpenHearingWizard,
+                                modifier = Modifier.fillMaxWidth().testTag("open_hearing_wizard_button")
+                            ) {
+                                Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Run 30s Hearing Calibration Wizard")
+                            }
+                        }
+
+                        if (onSelectBassHaptics != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("4D Cinema Bass Haptics", style = MaterialTheme.typography.titleSmall)
+                                    Text(bassHapticsStatus, style = MaterialTheme.typography.labelSmall, color = ChampagneGold)
+                                }
+                                Text(
+                                    "Pulses gently on heavy sub-bass drops (20–100 Hz); silent on dialogue.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                    BassHapticsIntensity.entries.forEach { level ->
+                                        val selected = bassHapticsIntensity == level
+                                        Surface(
+                                            onClick = { onSelectBassHaptics(level) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) ChampagneGold.copy(alpha = 0.2f) else SurfaceHigh,
+                                            border = BorderStroke(1.dp, if (selected) ChampagneGold else GlassBorder),
+                                            modifier = Modifier.weight(1f).testTag("bass_haptics_${level.id}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = level.label,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (selected) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -6,6 +6,7 @@ import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import com.example.audio.AmbientKnockDetector
+import com.example.audio.BassHapticsEngine
 import com.example.audio.BluetoothAudioMonitor
 import com.example.audio.SilkAudioEngine
 import com.example.audio.SpatialAudioController
@@ -17,6 +18,7 @@ import com.example.data.vault.VaultManager
 import com.example.player.AudioDelayProcessor
 import com.example.player.CineBeamServer
 import com.example.player.PlaybackManager
+import com.example.player.WatchTogetherManager
 import com.example.update.GitHubUpdateManager
 
 class AppContainer(application: Application) {
@@ -30,6 +32,8 @@ class AppContainer(application: Application) {
     val beamServer: CineBeamServer by lazy { CineBeamServer(application) }
     val silkAudioEngine: SilkAudioEngine by lazy { SilkAudioEngine() }
     val spatialController: SpatialAudioController by lazy { SpatialAudioController(application) }
+    val bassHapticsEngine: BassHapticsEngine by lazy { BassHapticsEngine(application) }
+    val watchTogetherManager: WatchTogetherManager by lazy { WatchTogetherManager() }
     val ambientKnockDetector: AmbientKnockDetector by lazy { AmbientKnockDetector(application) }
     val audioDelayProcessor: AudioDelayProcessor by lazy { AudioDelayProcessor() }
     val bluetoothMonitor: BluetoothAudioMonitor by lazy { BluetoothAudioMonitor(application) }
@@ -40,6 +44,8 @@ class AppContainer(application: Application) {
             prefs = preferences,
             silkAudioEngine = silkAudioEngine,
             spatialController = spatialController,
+            bassHapticsEngine = bassHapticsEngine,
+            watchTogetherManager = watchTogetherManager,
             ambientKnockDetector = ambientKnockDetector,
             audioDelayProcessor = audioDelayProcessor,
             bluetoothMonitor = bluetoothMonitor
