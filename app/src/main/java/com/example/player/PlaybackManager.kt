@@ -1,11 +1,13 @@
 package com.example.player
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -427,15 +429,32 @@ class PlaybackManager(
     }
 
     fun ensureServiceStarted() {
+        if (player != null) return
         val intent = Intent(context, PlaybackService::class.java)
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
+            if (appInForeground) {
                 context.startService(intent)
+            } else {
+                ContextCompat.startForegroundService(context, intent)
             }
-        } catch (_: Throwable) {
-            try { context.startService(intent) } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            if (appInForeground) {
+                try {
+                    ContextCompat.startForegroundService(context, intent)
+                } catch (fgsError: Throwable) {
+                    logServiceStartFailure(fgsError)
+                }
+            } else {
+                logServiceStartFailure(t)
+            }
+        }
+    }
+
+    private fun logServiceStartFailure(t: Throwable) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+            Log.w("PlaybackManager", "Foreground service start blocked by system", t)
+        } else {
+            Log.w("PlaybackManager", "Failed to start PlaybackService", t)
         }
     }
 
