@@ -103,12 +103,18 @@ fun MusicScreen(
     val previewVinyl = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_music_placeholder)
     } else null
-    val ambientAlpha by rememberInfiniteTransition(label = "musicBg").animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.36f,
-        animationSpec = infiniteRepeatable(tween(4500), RepeatMode.Reverse),
-        label = "bgAlpha"
-    )
+    val ambientAlpha = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "musicBg")
+        val animated by transition.animateFloat(
+            initialValue = 0.22f,
+            targetValue = 0.34f,
+            animationSpec = infiniteRepeatable(tween(4500), RepeatMode.Reverse),
+            label = "bgAlpha"
+        )
+        animated
+    } else {
+        0.22f
+    }
     val lyricsListState = rememberLazyListState()
     LaunchedEffect(activeLyricIndex) {
         if (activeLyricIndex >= 0 && activeLyricIndex < lyricLines.size) {
@@ -117,7 +123,7 @@ fun MusicScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Apple-Music-grade animated blurred artwork ambient backdrop
+        // Artwork backdrop; heavy blur runs only while actively playing to avoid idle GPU/battery drain
         AsyncImage(
             model = artworkUri ?: R.drawable.img_music_placeholder,
             contentDescription = null,
@@ -125,7 +131,7 @@ fun MusicScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .alpha(ambientAlpha)
-                .blur(42.dp)
+                .then(if (isPlaying) Modifier.blur(28.dp) else Modifier)
         )
         Box(
             modifier = Modifier

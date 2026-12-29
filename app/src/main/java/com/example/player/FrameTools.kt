@@ -11,6 +11,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.LruCache
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.TextureView
@@ -41,6 +42,55 @@ data class AmbilightPalette(
  * - Low-res OLED Ambilight edge color sampling
  */
 object FrameTools {
+
+    private const val MAX_CACHE_KB = 16 * 1024
+    private const val MAX_THUMB_WIDTH_PX = 320
+
+    private val thumbCache = object : LruCache<String, Bitmap>(MAX_CACHE_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.byteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    fun getCachedThumbnail(key: String): Bitmap? = thumbCache.get(key)
+
+    fun clearThumbnailCache() {
+        thumbCache.evictAll()
+    }
+
+    private fun toLowRamRgb565(source: Bitmap, maxWidth: Int): Bitmap {
+        val targetW = source.width.coerceAtMost(maxWidth.coerceAtLeast(1))
+        val targetH = if (source.width > targetW) {
+            ((source.height.toLong() * targetW) / source.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+        } else {
+            source.height.coerceAtLeast(1)
+        }
+        var scaled: Bitmap = source
+        return try {
+            if (source.width > targetW) {
+                scaled = Bitmap.createScaledBitmap(source, targetW, targetH, true)
+            }
+            if (scaled.config == Bitmap.Config.RGB_565) {
+                if (scaled !== source) source.recycle()
+                scaled
+            } else {
+                val rgb565 = scaled.copy(Bitmap.Config.RGB_565, false)
+                if (rgb565 != null) {
+                    if (scaled !== source) scaled.recycle()
+                    source.recycle()
+                    rgb565
+                } else {
+                    if (scaled !== source) source.recycle()
+                    scaled
+                }
+            }
+        } catch (_: Throwable) {
+            if (scaled !== source) {
+                try { scaled.recycle() } catch (_: Throwable) {}
+            }
+            source
+        }
+    }
 
     suspend fun captureAndSaveSnapshot(
         context: Context,
@@ -217,12 +267,12 @@ object FrameTools {
                 val tsMs = (i * step + step / 2).coerceIn(0L, durationMs - 200L)
                 val outFile = File(dir, "frame_$i.jpg")
                 if (!outFile.exists()) {
-                    val bmp = try {
+                    val rawBmp = try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                             retriever.getScaledFrameAtTime(
                                 tsMs * 1000L,
                                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                320,
+                                MAX_THUMB_WIDTH_PX,
                                 180
                             )
                         } else {
@@ -231,11 +281,15 @@ object FrameTools {
                     } catch (_: Throwable) {
                         null
                     }
-                    if (bmp != null) {
-                        FileOutputStream(outFile).use { out ->
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 76, out)
+                    if (rawBmp != null) {
+                        val bmp = toLowRamRgb565(rawBmp, MAX_THUMB_WIDTH_PX)
+                        try {
+                            FileOutputStream(outFile).use { out ->
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 74, out)
+                            }
+                        } finally {
+                            bmp.recycle()
                         }
-                        bmp.recycle()
                     }
                 }
                 if (outFile.exists()) {
@@ -257,10 +311,12 @@ object FrameTools {
         val dir = File(context.cacheDir, "bookmarks").apply { if (!exists()) mkdirs() }
         val outFile = File(dir, "bm_${uri.toString().hashCode()}_${positionMs}.jpg")
         if (outFile.exists()) return@withContext outFile.absolutePath
-        val bmp = extractSingleFrame(context, uri, positionMs, maxWidth = 320) ?: return@withContext ""
+        val rawBmp = extractSingleFrame(context, uri, positionMs, maxWidth = MAX_THUMB_WIDTH_PX)
+            ?: return@withContext ""
+        val bmp = toLowRamRgb565(rawBmp, MAX_THUMB_WIDTH_PX)
         return@withContext try {
             FileOutputStream(outFile).use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
             }
             outFile.absolutePath
         } catch (_: Throwable) {
@@ -279,8 +335,8 @@ object FrameTools {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                val aspectH = (maxWidth * 9) / 16
+            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val aspectH = ((maxWidth * 9) / 16).coerceAtLeast(1)
                 retriever.getScaledFrameAtTime(
                     positionMs.coerceAtLeast(0L) * 1000L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
@@ -293,6 +349,7 @@ object FrameTools {
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                 )
             }
+            raw?.let { toLowRamRgb565(it, maxWidth) }
         } catch (_: Throwable) {
             null
         } finally {

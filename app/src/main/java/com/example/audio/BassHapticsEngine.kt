@@ -3,12 +3,14 @@ package com.example.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.audiofx.Visualizer
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,9 +36,7 @@ enum class BassHapticsIntensity(val id: String, val label: String, val scale: Fl
 
 /**
  * Strictly opt-in 4D Cinema Bass Haptics engine.
- * Safely attaches Android's Visualizer to ExoPlayer's audioSessionId, measures 20Hz-100Hz
- * sub-bass energy on a background coroutine against a rolling floor so dialogue never buzzes,
- * and triggers crisp throttled proportional vibration impacts during explosions and bass drops.
+ * Consumes ZERO CPU, RAM, or battery when OFF, paused, backgrounded, or sessionId is invalid.
  */
 class BassHapticsEngine(private val context: Context) {
 
@@ -45,6 +45,7 @@ class BassHapticsEngine(private val context: Context) {
     private var workerJob: Job? = null
     private var attachedSessionId: Int = 0
     private var currentIntensity: BassHapticsIntensity = BassHapticsIntensity.OFF
+    private var isPlaybackActive: Boolean = false
 
     private val _statusLabel = MutableStateFlow("Off")
     val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
@@ -64,16 +65,42 @@ class BassHapticsEngine(private val context: Context) {
     }
 
     fun hasRequiredPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        return try {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Synchronized
+    fun setPlaybackActive(active: Boolean) {
+        if (isPlaybackActive == active) return
+        isPlaybackActive = active
+        if (!active) {
+            stopVisualizerOnly()
+        } else if (currentIntensity != BassHapticsIntensity.OFF && isValidSessionId(attachedSessionId)) {
+            configure(attachedSessionId, currentIntensity)
+        }
     }
 
     @Synchronized
     fun configure(sessionId: Int, intensity: BassHapticsIntensity) {
         currentIntensity = intensity
-        if (intensity == BassHapticsIntensity.OFF || sessionId <= 0) {
+        if (intensity == BassHapticsIntensity.OFF) {
             stop()
             _statusLabel.value = "Off"
+            return
+        }
+        if (!isValidSessionId(sessionId)) {
+            stop()
+            _statusLabel.value = "Standby"
+            return
+        }
+        attachedSessionId = sessionId
+        if (!isPlaybackActive) {
+            stopVisualizerOnly()
+            _statusLabel.value = "Paused (${intensity.label})"
             return
         }
         if (vibrator?.hasVibrator() != true) {
@@ -86,16 +113,19 @@ class BassHapticsEngine(private val context: Context) {
             _statusLabel.value = "Needs audio permission"
             return
         }
-        if (attachedSessionId == sessionId && visualizer != null && workerJob?.isActive == true) {
+        if (visualizer != null && workerJob?.isActive == true) {
             _statusLabel.value = "4D Bass (${intensity.label})"
             return
         }
 
-        stop()
-        attachedSessionId = sessionId
+        stopVisualizerOnly()
         try {
             val vis = Visualizer(sessionId).apply {
-                captureSize = Visualizer.getCaptureSizeRange().firstOrNull() ?: 256
+                captureSize = try {
+                    Visualizer.getCaptureSizeRange().firstOrNull() ?: 256
+                } catch (_: Throwable) {
+                    256
+                }
                 scalingMode = Visualizer.SCALING_MODE_NORMALIZED
                 enabled = true
             }
@@ -103,7 +133,7 @@ class BassHapticsEngine(private val context: Context) {
             _statusLabel.value = "4D Bass (${intensity.label})"
             startAnalysisLoop(vis)
         } catch (_: Throwable) {
-            stop()
+            stopVisualizerOnly()
             _statusLabel.value = "Unavailable on this output"
         }
     }
@@ -114,13 +144,10 @@ class BassHapticsEngine(private val context: Context) {
             var rollingBassFloor = 12.0
             var lastPulseMs = 0L
 
-            while (isActive) {
+            while (isActive && isPlaybackActive && currentIntensity != BassHapticsIntensity.OFF) {
                 try {
-                    val intensity = currentIntensity
-                    if (intensity == BassHapticsIntensity.OFF) break
                     val status = vis.getFft(fft)
                     if (status == Visualizer.SUCCESS) {
-                        // Bin 0 is DC; bins 1..3 cover ~20Hz-120Hz at typical 44.1/48kHz capture sizes
                         val sampleRateHz = (vis.samplingRate / 1000.0).coerceAtLeast(16_000.0)
                         val binHz = sampleRateHz / fft.size.coerceAtLeast(1)
                         val maxBin = ((105.0 / binHz).toInt()).coerceIn(2, (fft.size / 2) - 1)
@@ -137,17 +164,17 @@ class BassHapticsEngine(private val context: Context) {
 
                         val threshold = (rollingBassFloor * 1.95).coerceAtLeast(24.0)
                         val now = System.currentTimeMillis()
-                        if (avgBass > threshold && (now - lastPulseMs) > 190L) {
+                        if (avgBass > threshold && (now - lastPulseMs) > 220L) {
                             lastPulseMs = now
                             val punch = ((avgBass - threshold) / (threshold * 0.9)).toFloat().coerceIn(0.25f, 1.0f)
-                            fireHapticPulse(punch, intensity)
+                            fireHapticPulse(punch, currentIntensity)
                         } else {
                             rollingBassFloor = rollingBassFloor * 0.90 + avgBass * 0.10
                         }
                     }
                 } catch (_: Throwable) {
                 }
-                delay(55L)
+                delay(80L)
             }
         }
     }
@@ -168,16 +195,23 @@ class BassHapticsEngine(private val context: Context) {
     }
 
     @Synchronized
-    fun stop() {
+    private fun stopVisualizerOnly() {
         workerJob?.cancel()
         workerJob = null
-        try {
-            visualizer?.enabled = false
-            visualizer?.release()
-        } catch (_: Throwable) {
-        } finally {
-            visualizer = null
-            attachedSessionId = 0
+        val vis = visualizer
+        visualizer = null
+        if (vis != null) {
+            try { vis.enabled = false } catch (_: Throwable) {}
+            try { vis.release() } catch (_: Throwable) {}
         }
     }
+
+    @Synchronized
+    fun stop() {
+        stopVisualizerOnly()
+        attachedSessionId = 0
+    }
+
+    private fun isValidSessionId(id: Int): Boolean =
+        id > 0 && id != C.AUDIO_SESSION_ID_UNSET && id != AudioManager.AUDIO_SESSION_ID_GENERATE
 }

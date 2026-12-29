@@ -106,16 +106,21 @@ fun SilkWaveRibbon(
     accentColor: Color = AuroraCyan,
     secondaryColor: Color = ChampagneGold
 ) {
-    val transition = rememberInfiniteTransition(label = "silk_wave")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (active) 2800 else 6500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "silk_phase"
-    )
+    val phase = if (active) {
+        val transition = rememberInfiniteTransition(label = "silk_wave")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "silk_phase"
+        )
+        animated
+    } else {
+        0f
+    }
 
     Canvas(modifier = modifier) {
         val w = size.width

@@ -99,15 +99,42 @@ class PlaybackManager(
     private var knockPulseJob: Job? = null
     private var fadeInJob: Job? = null
     private var liveRetryJob: Job? = null
+    private var dspSaveJob: Job? = null
     private var lastSavedAtMs: Long = 0L
     private var previousRouteName: String? = null
     private var previousRouteWireless: Boolean? = null
+    private var controlsVisible: Boolean = true
+    private var appInForeground: Boolean = true
+
+    private fun isValidAudioSessionId(sessionId: Int): Boolean {
+        return sessionId > 0 && sessionId != C.AUDIO_SESSION_ID_UNSET
+    }
+
+    fun setControlsVisible(visible: Boolean) {
+        controlsVisible = visible
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        val p = player
+        if (inForeground && p != null && p.isPlaying) {
+            startProgressLoop()
+        } else if (!inForeground && p != null && !p.isPlaying) {
+            progressJob?.cancel()
+            progressJob = null
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
-            silkAudioEngine.attachToSession(audioSessionId, _dspConfig.value)
-            spatialController.attach(audioSessionId, spatializerEnabled)
-            bassHapticsEngine.configure(audioSessionId, bassHapticsIntensity)
+            if (isValidAudioSessionId(audioSessionId)) {
+                silkAudioEngine.attachToSession(audioSessionId, _dspConfig.value)
+                spatialController.attach(audioSessionId, spatializerEnabled)
+                bassHapticsEngine.configure(audioSessionId, bassHapticsIntensity)
+                bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
+            } else {
+                bassHapticsEngine.setPlaybackActive(false)
+            }
             _uiState.update { it.copy(audioSessionId = audioSessionId) }
         }
 
@@ -118,10 +145,13 @@ class PlaybackManager(
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
+            bassHapticsEngine.setPlaybackActive(isPlaying)
             if (isPlaying) {
                 liveReconnectAttempts = 0
                 startProgressLoop()
             } else {
+                progressJob?.cancel()
+                progressJob = null
                 saveCurrentProgress()
             }
             watchTogetherManager.sendLocalAction(
@@ -157,6 +187,9 @@ class PlaybackManager(
                 }
             }
             if (ended) {
+                progressJob?.cancel()
+                progressJob = null
+                bassHapticsEngine.setPlaybackActive(false)
                 saveCurrentProgress(markCompleted = true)
                 maybeStartNextEpisodeCountdown()
             }
@@ -195,9 +228,11 @@ class PlaybackManager(
         bluetoothMonitor.start()
         scope.launch {
             prefs.silkDspConfig.collect { saved ->
-                _dspConfig.value = saved
-                audioDelayProcessor.setDelayMs(saved.audioDelayMs)
-                silkAudioEngine.applyConfig(saved)
+                if (saved != _dspConfig.value) {
+                    _dspConfig.value = saved
+                    audioDelayProcessor.setDelayMs(saved.audioDelayMs)
+                    silkAudioEngine.applyConfig(saved)
+                }
             }
         }
         scope.launch {
@@ -219,8 +254,11 @@ class PlaybackManager(
                 applyAdaptSoundForRoute(bluetoothMonitor.currentRoute.value)
                 player?.skipSilenceEnabled = p.skipSilenceEnabled
                 val sid = _uiState.value.audioSessionId
-                if (sid > 0) {
+                if (isValidAudioSessionId(sid)) {
                     bassHapticsEngine.configure(sid, p.bassHapticsIntensity)
+                    bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
+                } else {
+                    bassHapticsEngine.setPlaybackActive(false)
                 }
 
                 if (p.ambientKnockAlertEnabled && ambientKnockDetector.hasMicPermission()) {
@@ -360,10 +398,13 @@ class PlaybackManager(
 
         val sid = exoPlayer.audioSessionId
         exoPlayer.skipSilenceEnabled = skipSilenceEnabled
-        if (sid > 0) {
+        if (isValidAudioSessionId(sid)) {
             silkAudioEngine.attachToSession(sid, _dspConfig.value)
             spatialController.attach(sid, spatializerEnabled)
             bassHapticsEngine.configure(sid, bassHapticsIntensity)
+            bassHapticsEngine.setPlaybackActive(exoPlayer.isPlaying)
+        } else {
+            bassHapticsEngine.setPlaybackActive(false)
         }
         _uiState.update { it.copy(audioSessionId = sid) }
 
@@ -377,9 +418,28 @@ class PlaybackManager(
         saveCurrentProgress()
         saveCurrentVideoProfile()
         progressJob?.cancel()
+        progressJob = null
+        liveRetryJob?.cancel()
+        fadeInJob?.cancel()
+        smartReplayJob?.cancel()
+        knockPulseJob?.cancel()
+        bassHapticsEngine.setPlaybackActive(false)
         player?.removeListener(playerListener)
         player = null
         _playerRef.value = null
+    }
+
+    fun releaseAll() {
+        detachPlayer()
+        sleepTimerJob?.cancel()
+        nextEpisodeJob?.cancel()
+        dspSaveJob?.cancel()
+        silkAudioEngine.releaseEffects()
+        spatialController.release()
+        bassHapticsEngine.stop()
+        ambientKnockDetector.stop()
+        bluetoothMonitor.stop()
+        watchTogetherManager.stop()
     }
 
     fun playMedia(media: PlayableMedia) {
@@ -862,13 +922,16 @@ class PlaybackManager(
     }
 
     fun updateDspConfig(config: SilkDspConfig) {
+        if (_dspConfig.value == config) return
         _dspConfig.value = config
         audioDelayProcessor.setDelayMs(config.audioDelayMs)
         silkAudioEngine.applyConfig(config)
-        scope.launch {
+        dspSaveJob?.cancel()
+        dspSaveJob = scope.launch {
+            delay(120L)
             prefs.saveSilkDspConfig(config)
+            saveCurrentVideoProfile()
         }
-        saveCurrentVideoProfile()
     }
 
     /**
@@ -946,19 +1009,22 @@ class PlaybackManager(
         progressJob = scope.launch {
             while (true) {
                 val p = player ?: break
+                if (!p.isPlaying && p.playbackState != Player.STATE_BUFFERING) break
+
                 val pos = p.currentPosition.coerceAtLeast(0L)
                 val dur = p.duration.takeIf { it > 0L } ?: 0L
                 val buf = p.bufferedPosition.coerceAtLeast(0L)
 
                 // A-B Repeat Loop enforcement
-                val a = _uiState.value.abStartMs
-                val b = _uiState.value.abEndMs
+                val stateSnap = _uiState.value
+                val a = stateSnap.abStartMs
+                val b = stateSnap.abEndMs
                 if (a != null && b != null && b > a && pos >= b && p.isPlaying) {
                     p.seekTo(a)
                 }
 
                 // Smooth Track Crossfade fade-out for audio tracks
-                if (!_uiState.value.isVideo && crossfadeSeconds > 0 && dur > 0L && p.isPlaying) {
+                if (!stateSnap.isVideo && crossfadeSeconds > 0 && dur > 0L && p.isPlaying) {
                     val remainingMs = dur - pos
                     val crossMs = crossfadeSeconds * 1000L
                     if (remainingMs in 1..crossMs) {
@@ -984,7 +1050,13 @@ class PlaybackManager(
                     saveCurrentProgress()
                     lastSavedAtMs = now
                 }
-                delay(180L)
+                val needsFasterSync = appInForeground && (
+                    controlsVisible ||
+                        stateSnap.externalSubtitleCues.isNotEmpty() ||
+                        stateSnap.secondarySubtitleCues.isNotEmpty() ||
+                        stateSnap.lyricLines.isNotEmpty()
+                    )
+                delay(if (needsFasterSync) 500L else 1000L)
             }
         }
     }

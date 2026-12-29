@@ -447,6 +447,16 @@ class CineSilkViewModel(application: Application) : AndroidViewModel(application
     fun loadExternalLyrics(uri: Uri) = playbackManager.loadExternalLyrics(uri)
     fun setSleepTimer(option: SleepTimerOption) = playbackManager.setSleepTimer(option)
     fun clearPlaybackError() = playbackManager.clearError()
+    fun setPlayerControlsVisible(visible: Boolean) = playbackManager.setControlsVisible(visible)
+    fun setAppInForeground(inForeground: Boolean) = playbackManager.setAppInForeground(inForeground)
+
+    fun stopBackgroundServers() {
+        beamServer.stop()
+        watchTogetherManager.stop()
+        container.ambientKnockDetector.stop()
+        container.bassHapticsEngine.setPlaybackActive(false)
+        FrameTools.clearThumbnailCache()
+    }
 
     // Live TV Hub actions
     fun addLivePlaylistUrl(name: String, url: String) {

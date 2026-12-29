@@ -46,6 +46,7 @@ class AmbientKnockDetector(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     fun start(): Boolean {
         if (_isRunning.value) return true
         if (!hasMicPermission()) return false
@@ -118,12 +119,14 @@ class AmbientKnockDetector(private val context: Context) {
         return true
     }
 
+    @Synchronized
     fun stop() {
         monitorJob?.cancel()
         monitorJob = null
         stopInternal()
     }
 
+    @Synchronized
     private fun stopInternal() {
         try {
             audioRecord?.stop()

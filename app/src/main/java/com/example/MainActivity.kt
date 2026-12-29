@@ -170,10 +170,25 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        if (!isInPipState.value) {
+            viewModel.setAppInForeground(false)
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         try {
             unregisterReceiver(pipReceiver)
         } catch (_: Throwable) {
+        }
+        if (!isChangingConfigurations) {
+            viewModel.stopBackgroundServers()
         }
         super.onDestroy()
     }
@@ -712,6 +727,7 @@ private fun CineSilkApp(
                         onSavePictureGradingCsv = viewModel::setPictureGradingCsv,
                         watchTogetherState = watchTogetherState,
                         onOpenWatchTogether = { showWatchTogetherDialog = true },
+                        onControlsVisibilityChanged = viewModel::setPlayerControlsVisible,
                         onShowMessage = viewModel::showMessage
                     )
                 }

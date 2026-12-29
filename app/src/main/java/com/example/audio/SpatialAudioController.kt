@@ -5,51 +5,69 @@ import android.media.AudioManager
 import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.util.Log
+import androidx.media3.common.C
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executors
 
+/**
+ * Provides optional 3D Cinema Spatializer / Crossfeed for wireless earbuds.
+ * Runs all Virtualizer calls off the main thread with strict session validation and try/catch guards.
+ */
 data class SpatialStatus(
     val enabled: Boolean = false,
     val backend: String = "Off"
 )
 
-/**
- * Provides optional 3D Cinema Spatializer / Crossfeed for wireless earbuds.
- * Uses Android's native Spatializer status detection (API 32+) paired with Virtualizer
- * stereo widening wrapped safely in try/catch so it never crashes on any codec or device.
- */
 @Suppress("DEPRECATION")
 class SpatialAudioController(private val context: Context) {
 
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CineSilk-Spatial").apply { isDaemon = true }
+    }
+    private val lock = Any()
+
     private var virtualizer: Virtualizer? = null
     private var currentSessionId: Int = 0
+
+    @Volatile
     private var isEnabled: Boolean = false
 
     private val _status = MutableStateFlow(SpatialStatus())
     val status: StateFlow<SpatialStatus> = _status.asStateFlow()
 
-    @Synchronized
     fun attach(audioSessionId: Int, enabled: Boolean) {
         isEnabled = enabled
-        if (audioSessionId <= 0) {
-            _status.value = SpatialStatus(enabled, if (enabled) "Standby" else "Off")
+        executor.execute {
+            synchronized(lock) {
+                if (!isValidSessionId(audioSessionId)) {
+                    releaseLocked()
+                    _status.value = SpatialStatus(false, if (enabled) "Standby" else "Off")
+                    return@execute
+                }
+                if (currentSessionId != audioSessionId) {
+                    releaseLocked()
+                    currentSessionId = audioSessionId
+                }
+                applyLocked(enabled)
+            }
+        }
+    }
+
+    fun setEnabled(enabled: Boolean) {
+        if (isEnabled == enabled && !enabled) {
             return
         }
-        if (currentSessionId != audioSessionId) {
-            release()
-            currentSessionId = audioSessionId
-        }
-        apply(enabled)
-    }
-
-    @Synchronized
-    fun setEnabled(enabled: Boolean) {
         isEnabled = enabled
-        apply(enabled)
+        executor.execute {
+            synchronized(lock) {
+                applyLocked(enabled)
+            }
+        }
     }
 
-    private fun apply(enabled: Boolean) {
+    private fun applyLocked(enabled: Boolean) {
         if (!enabled) {
             try {
                 virtualizer?.enabled = false
@@ -70,14 +88,18 @@ class SpatialAudioController(private val context: Context) {
             false
         }
 
-        if (currentSessionId > 0) {
+        if (isValidSessionId(currentSessionId)) {
             try {
                 if (virtualizer == null) {
                     virtualizer = Virtualizer(0, currentSessionId)
                 }
                 virtualizer?.let { v ->
-                    if (v.strengthSupported) {
-                        v.setStrength(if (platformSpatialAvailable) 320.toShort() else 520.toShort())
+                    val strengthOk = try { v.strengthSupported } catch (_: Throwable) { false }
+                    if (strengthOk) {
+                        try {
+                            v.setStrength(if (platformSpatialAvailable) 320.toShort() else 520.toShort())
+                        } catch (_: Throwable) {
+                        }
                     }
                     v.enabled = true
                     _status.value = SpatialStatus(
@@ -88,7 +110,9 @@ class SpatialAudioController(private val context: Context) {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Virtualizer unavailable on session=$currentSessionId", t)
-                release()
+                val badSid = currentSessionId
+                releaseLocked()
+                currentSessionId = badSid
             }
         }
 
@@ -98,17 +122,26 @@ class SpatialAudioController(private val context: Context) {
         )
     }
 
-    @Synchronized
     fun release() {
-        try {
-            virtualizer?.enabled = false
-            virtualizer?.release()
-        } catch (_: Throwable) {
-        } finally {
-            virtualizer = null
-            currentSessionId = 0
+        executor.execute {
+            synchronized(lock) {
+                releaseLocked()
+            }
         }
     }
+
+    private fun releaseLocked() {
+        val v = virtualizer
+        virtualizer = null
+        currentSessionId = 0
+        if (v != null) {
+            try { v.enabled = false } catch (_: Throwable) {}
+            try { v.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun isValidSessionId(id: Int): Boolean =
+        id > 0 && id != C.AUDIO_SESSION_ID_UNSET && id != AudioManager.AUDIO_SESSION_ID_GENERATE
 
     companion object {
         private const val TAG = "SpatialAudioController"

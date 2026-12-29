@@ -60,7 +60,7 @@ class PlaybackService : MediaSessionService() {
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
             }
-        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
 
         val loadControl = DefaultLoadControl.Builder()
@@ -84,7 +84,7 @@ class PlaybackService : MediaSessionService() {
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 
         try {
@@ -126,7 +126,12 @@ class PlaybackService : MediaSessionService() {
             receiverRegistered = false
         }
         val app = application as? CineSilkApplication
-        app?.container?.playbackManager?.detachPlayer()
+        app?.container?.let { c ->
+            c.playbackManager.detachPlayer()
+            c.silkAudioEngine.releaseEffects()
+            c.spatialController.release()
+            c.bassHapticsEngine.stop()
+        }
         mediaSession?.run {
             player.release()
             release()
