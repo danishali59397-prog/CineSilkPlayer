@@ -58,30 +58,35 @@ fun NerdStatsOverlay(
 
     LaunchedEffect(player, audioRoute, activePreset, dspBackend, bassHapticsStatus) {
         while (true) {
-            val vf = player?.videoFormat
-            val af = player?.audioFormat
-            val dropped = player?.videoDecoderCounters?.droppedBufferCount ?: 0
+            try {
+                val vf = player?.videoFormat
+                val af = player?.audioFormat
+                val dropped = player?.videoDecoderCounters?.droppedBufferCount ?: 0
 
-            val videoCodec = vf?.sampleMimeType?.substringAfterLast('/')?.uppercase() ?: "N/A"
-            val resolution = if (vf != null && vf.width > 0 && vf.height > 0) "${vf.width}×${vf.height}" else "N/A"
-            val fps = if (vf != null && vf.frameRate > 0f) "%.2f fps".format(vf.frameRate) else "—"
-            val audioCodec = af?.sampleMimeType?.substringAfterLast('/')?.uppercase() ?: "N/A"
-            val sampleRate = if (af != null && af.sampleRate > 0) "${af.sampleRate / 1000f} kHz" else "—"
-            val bitrate = if (af != null && af.bitrate > 0) "${af.bitrate / 1000} kbps" else "—"
-            val channels = if (af != null && af.channelCount > 0) "${af.channelCount}ch" else "—"
+                val videoCodec = vf?.sampleMimeType?.substringAfterLast('/')?.uppercase() ?: "N/A"
+                val resolution = if (vf != null && vf.width > 0 && vf.height > 0) "${vf.width}×${vf.height}" else "N/A"
+                val fps = if (vf != null && vf.frameRate > 0f) "%.2f fps".format(vf.frameRate) else "—"
+                val audioCodec = af?.sampleMimeType?.substringAfterLast('/')?.uppercase() ?: "N/A"
+                val sampleRate = if (af != null && af.sampleRate > 0) "${af.sampleRate / 1000f} kHz" else "—"
+                val bitrate = if (af != null && af.bitrate > 0) "${af.bitrate / 1000} kbps" else "—"
+                val channels = if (af != null && af.channelCount > 0) "${af.channelCount}ch" else "—"
 
-            val batteryPct = readBatteryPercent(context)
-            val thermal = readThermalStatus(context)
+                val batteryPct = readBatteryPercent(context)
+                val thermal = readThermalStatus(context)
 
-            lines = listOf(
-                "Video" to "$videoCodec • $resolution • $fps",
-                "Dropped" to "$dropped frames",
-                "Audio" to "$audioCodec • $channels • $sampleRate • $bitrate",
-                "Output" to audioRoute.deviceName,
-                "DSP" to "${activePreset.shortName} ($dspBackend)",
-                "4D Haptics" to bassHapticsStatus,
-                "System" to "Battery $batteryPct • Thermal $thermal"
-            )
+                lines = listOf(
+                    "Video" to "$videoCodec • $resolution • $fps",
+                    "Dropped" to "$dropped frames",
+                    "Audio" to "$audioCodec • $channels • $sampleRate • $bitrate",
+                    "Output" to audioRoute.deviceName,
+                    "DSP" to "${activePreset.shortName} ($dspBackend)",
+                    "4D Haptics" to bassHapticsStatus,
+                    "System" to "Battery $batteryPct • Thermal $thermal"
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                break
+            } catch (_: Throwable) {
+            }
             delay(1000L)
         }
     }

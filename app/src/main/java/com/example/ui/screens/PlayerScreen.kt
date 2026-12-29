@@ -294,38 +294,45 @@ fun PlayerScreen(
 
     // Report controls visibility so PlaybackManager throttles polling (500ms visible / 1000ms hidden)
     LaunchedEffect(controlsVisible) {
-        onControlsVisibilityChanged(controlsVisible)
+        try { onControlsVisibilityChanged(controlsVisible) } catch (_: Throwable) {}
     }
     DisposableEffect(Unit) {
         onDispose {
-            onControlsVisibilityChanged(false)
+            try { onControlsVisibilityChanged(false) } catch (_: Throwable) {}
         }
     }
 
     // OLED Ambilight Edge Glow sampler (strictly OFF by default; throttled to 750ms only while actively playing)
     LaunchedEffect(playerPrefs.ambilightEnabled, state.isPlaying, state.mediaUri, state.isAudioOnlyMode, isInPipMode) {
-        if (!playerPrefs.ambilightEnabled || !state.isPlaying || !state.isVideo || state.isAudioOnlyMode || isInPipMode) {
-            ambilightPalette = AmbilightPalette()
-            return@LaunchedEffect
-        }
-        val uri = state.mediaUri?.let { Uri.parse(it) }
-        while (true) {
-            val sampled = FrameTools.sampleAmbilight(
-                context = context,
-                videoSurfaceChild = playerViewRef?.videoSurfaceView,
-                mediaUri = uri,
-                positionMs = state.currentPositionMs
-            )
-            if (sampled != null) ambilightPalette = sampled
-            delay(750L)
+        try {
+            if (!playerPrefs.ambilightEnabled || !state.isPlaying || !state.isVideo || state.isAudioOnlyMode || isInPipMode) {
+                ambilightPalette = AmbilightPalette()
+                return@LaunchedEffect
+            }
+            val uri = state.mediaUri?.let { Uri.parse(it) }
+            while (true) {
+                val sampled = try {
+                    FrameTools.sampleAmbilight(
+                        context = context,
+                        videoSurfaceChild = playerViewRef?.videoSurfaceView,
+                        mediaUri = uri,
+                        positionMs = state.currentPositionMs
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+                if (sampled != null) ambilightPalette = sampled
+                delay(750L)
+            }
+        } catch (_: Throwable) {
         }
     }
 
     // Match Cinema Frame Rate (Android 11+ Surface.setFrameRate)
     LaunchedEffect(playerPrefs.matchFrameRateEnabled, state.videoFrameRate, playerViewRef) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val sv = playerViewRef?.videoSurfaceView as? SurfaceView
-            try {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sv = playerViewRef?.videoSurfaceView as? SurfaceView
                 if (playerPrefs.matchFrameRateEnabled && state.videoFrameRate > 10f) {
                     sv?.holder?.surface?.setFrameRate(
                         state.videoFrameRate,
@@ -334,8 +341,8 @@ fun PlayerScreen(
                 } else {
                     sv?.holder?.surface?.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
                 }
-            } catch (_: Throwable) {
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -446,22 +453,25 @@ fun PlayerScreen(
                     }.also { playerViewRef = it }
                 },
                 update = { pv ->
-                    playerViewRef = pv
-                    if (pv.player !== player) pv.player = player
-                    // Release keepScreenOn immediately when paused or in Pocket Audio mode
-                    pv.keepScreenOn = state.isPlaying && state.isVideo && !state.isAudioOnlyMode
-                    pv.resizeMode = when (playerPrefs.aspectRatioMode) {
-                        AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                        AspectRatioMode.CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
-                        AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val filter = buildVisualColorFilter(playerPrefs.visualProfile, gradingConfig)
-                        pv.setRenderEffect(
-                            if (filter != null) RenderEffect.createColorFilterEffect(filter) else null
-                        )
+                    try {
+                        playerViewRef = pv
+                        if (pv.player !== player) pv.player = player
+                        // Release keepScreenOn immediately when paused or in Pocket Audio mode
+                        pv.keepScreenOn = state.isPlaying && state.isVideo && !state.isAudioOnlyMode
+                        pv.resizeMode = when (playerPrefs.aspectRatioMode) {
+                            AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            AspectRatioMode.CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
+                            AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val filter = buildVisualColorFilter(playerPrefs.visualProfile, gradingConfig)
+                            pv.setRenderEffect(
+                                if (filter != null) RenderEffect.createColorFilterEffect(filter) else null
+                            )
+                        }
+                    } catch (_: Throwable) {
                     }
                 },
                 modifier = Modifier

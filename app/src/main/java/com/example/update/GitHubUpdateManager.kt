@@ -85,88 +85,96 @@ class GitHubUpdateManager(private val context: Context) {
     }
 
     suspend fun checkForUpdates(customRepoOverride: String = "", silentIfNoRepo: Boolean = false) {
-        val repo = resolveEffectiveRepo(customRepoOverride)
-        if (repo.isEmpty()) {
-            if (!silentIfNoRepo) {
-                _state.value = UpdateUiState.Error(
-                    "GitHub repository is not configured yet. Enter owner/repo in Settings or build from GitHub Actions."
-                )
+        try {
+            val repo = resolveEffectiveRepo(customRepoOverride)
+            if (repo.isEmpty()) {
+                if (!silentIfNoRepo) {
+                    _state.value = UpdateUiState.Error(
+                        "GitHub repository is not configured yet. Enter owner/repo in Settings or build from GitHub Actions."
+                    )
+                }
+                return
             }
-            return
-        }
 
-        _state.value = UpdateUiState.Checking
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                val releaseJson = httpGetString("https://api.github.com/repos/$repo/releases/tags/latest")
-                val releaseObj = JSONObject(releaseJson)
-                val notes = releaseObj.optString("body", "Bug fixes and improvements.").trim()
-                val assets = releaseObj.optJSONArray("assets")
+            _state.value = UpdateUiState.Checking
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val releaseJson = httpGetString("https://api.github.com/repos/$repo/releases/tags/latest")
+                    val releaseObj = JSONObject(releaseJson)
+                    val notes = releaseObj.optString("body", "Bug fixes and improvements.").trim()
+                    val assets = releaseObj.optJSONArray("assets")
 
-                var versionJsonUrl: String? = null
-                var apkUrl: String? = null
-                var apkName = "CineSilkPlayer.apk"
+                    var versionJsonUrl: String? = null
+                    var apkUrl: String? = null
+                    var apkName = "CineSilkPlayer.apk"
 
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.getJSONObject(i)
-                        val name = a.optString("name", "")
-                        val url = a.optString("browser_download_url", "")
-                        if (name.equals("version.json", ignoreCase = true)) {
-                            versionJsonUrl = url
-                        } else if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = url
-                            apkName = name
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val a = assets.getJSONObject(i)
+                            val name = a.optString("name", "")
+                            val url = a.optString("browser_download_url", "")
+                            if (name.equals("version.json", ignoreCase = true)) {
+                                versionJsonUrl = url
+                            } else if (name.endsWith(".apk", ignoreCase = true)) {
+                                apkUrl = url
+                                apkName = name
+                            }
                         }
                     }
+
+                    val versionParsed = if (versionJsonUrl != null) {
+                        UpdateVersionLogic.parseVersionJson(httpGetString(versionJsonUrl))
+                    } else {
+                        val directJson = runCatching {
+                            httpGetString("https://github.com/$repo/releases/download/latest/version.json")
+                        }.getOrNull()
+                        directJson?.let { UpdateVersionLogic.parseVersionJson(it) }
+                    }
+
+                    if (versionParsed == null) {
+                        error("Could not read version.json from the latest GitHub Release.")
+                    }
+
+                    val finalApkUrl = apkUrl
+                        ?: "https://github.com/$repo/releases/download/latest/${versionParsed.third}"
+
+                    RemoteReleaseInfo(
+                        versionCode = versionParsed.first,
+                        versionName = versionParsed.second,
+                        apkName = apkName,
+                        downloadUrl = finalApkUrl,
+                        releaseNotes = notes
+                    )
                 }
-
-                val versionParsed = if (versionJsonUrl != null) {
-                    UpdateVersionLogic.parseVersionJson(httpGetString(versionJsonUrl))
-                } else {
-                    val directJson = runCatching {
-                        httpGetString("https://github.com/$repo/releases/download/latest/version.json")
-                    }.getOrNull()
-                    directJson?.let { UpdateVersionLogic.parseVersionJson(it) }
-                }
-
-                if (versionParsed == null) {
-                    error("Could not read version.json from the latest GitHub Release.")
-                }
-
-                val finalApkUrl = apkUrl
-                    ?: "https://github.com/$repo/releases/download/latest/${versionParsed.third}"
-
-                RemoteReleaseInfo(
-                    versionCode = versionParsed.first,
-                    versionName = versionParsed.second,
-                    apkName = apkName,
-                    downloadUrl = finalApkUrl,
-                    releaseNotes = notes
-                )
             }
-        }
 
-        result.fold(
-            onSuccess = { release ->
-                if (UpdateVersionLogic.isUpdateAvailable(BuildConfig.VERSION_CODE, release.versionCode)) {
-                    _state.value = UpdateUiState.UpdateAvailable(release)
-                } else {
+            result.fold(
+                onSuccess = { release ->
+                    if (UpdateVersionLogic.isUpdateAvailable(BuildConfig.VERSION_CODE, release.versionCode)) {
+                        _state.value = UpdateUiState.UpdateAvailable(release)
+                    } else {
+                        if (silentIfNoRepo) {
+                            _state.value = UpdateUiState.Idle
+                        } else {
+                            _state.value = UpdateUiState.UpToDate(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+                        }
+                    }
+                },
+                onFailure = { err ->
                     if (silentIfNoRepo) {
                         _state.value = UpdateUiState.Idle
                     } else {
-                        _state.value = UpdateUiState.UpToDate(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+                        _state.value = UpdateUiState.Error(err.localizedMessage ?: "Failed to check for updates.")
                     }
                 }
-            },
-            onFailure = { err ->
-                if (silentIfNoRepo) {
-                    _state.value = UpdateUiState.Idle
-                } else {
-                    _state.value = UpdateUiState.Error(err.localizedMessage ?: "Failed to check for updates.")
-                }
+            )
+        } catch (t: Throwable) {
+            if (silentIfNoRepo) {
+                _state.value = UpdateUiState.Idle
+            } else {
+                _state.value = UpdateUiState.Error(t.localizedMessage ?: "Failed to check for updates.")
             }
-        )
+        }
     }
 
     suspend fun downloadAndInstall(release: RemoteReleaseInfo) {

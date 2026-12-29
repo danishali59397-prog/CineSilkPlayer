@@ -72,8 +72,18 @@ class SilkAudioEngine {
     @Volatile
     private var loudnessNormalizationEnabled: Boolean = false
 
+    @Volatile
+    private var activeChannelCount: Int = 2
+
     private val _status = MutableStateFlow(SilkEngineStatus())
     val status: StateFlow<SilkEngineStatus> = _status.asStateFlow()
+
+    fun setActiveChannelCount(channelCount: Int) {
+        val safeCount = if (channelCount > 0) channelCount else 2
+        if (activeChannelCount == safeCount) return
+        activeChannelCount = safeCount
+        enqueueApply(lastConfig)
+    }
 
     fun setAdaptSoundProfile(profile: HearingProfile?) {
         val normalized = profile?.takeUnless { it.isNeutral }
@@ -106,30 +116,25 @@ class SilkAudioEngine {
             return
         }
 
-        dspExecutor.execute {
-            synchronized(lock) {
-                if (currentSessionId == audioSessionId && hasActiveEffect()) {
-                    applyConfigLocked(lastConfig)
-                    return@execute
+        try {
+            dspExecutor.execute {
+                try {
+                    synchronized(lock) {
+                        if (currentSessionId != audioSessionId) {
+                            releaseEffectsLocked()
+                            currentSessionId = audioSessionId
+                        }
+                        // Strict lazy attach: do NOT allocate DynamicsProcessing until a non-Normal preset
+                        // or enhancement is actually active on a stereo/mono session.
+                        applyConfigLocked(lastConfig)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "attachToSession error; staying in safe bypass", t)
+                    synchronized(lock) { releaseEffectsLocked() }
                 }
-
-                releaseEffectsLocked()
-                currentSessionId = audioSessionId
-
-                val attachedDp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                    dpFailedSessionId != audioSessionId
-                ) {
-                    tryCreateDynamicsProcessingLocked(audioSessionId)
-                } else {
-                    false
-                }
-
-                if (!attachedDp) {
-                    tryCreateFallbackEffectsLocked(audioSessionId)
-                }
-
-                applyConfigLocked(lastConfig)
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to schedule attachToSession", t)
         }
     }
 
@@ -178,24 +183,71 @@ class SilkAudioEngine {
             return
         }
 
+        val hearing = adaptSoundProfile
+        val normActive = loudnessNormalizationEnabled
+        val needsEffect = !params.bypass || hearing != null || normActive
+
         if (!isValidSessionId(currentSessionId)) {
             _status.value = SilkEngineStatus(
                 attachedSessionId = 0,
-                backend = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) "DynamicsProcessing (Ready)" else "Classic DSP (Ready)",
-                isBypassed = params.bypass
+                backend = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) "Standby" else "Classic DSP (Standby)",
+                isBypassed = !needsEffect
             )
             return
+        }
+
+        // Guard multichannel audio (e.g. 5.1 / 7.1 MKV): bypass native 2ch effects safely to avoid BT/HAL crashes
+        if (activeChannelCount > 2) {
+            if (hasActiveEffect()) {
+                val sid = currentSessionId
+                releaseEffectsLocked()
+                currentSessionId = sid
+            }
+            _status.value = SilkEngineStatus(
+                attachedSessionId = currentSessionId,
+                backend = "Multichannel Safe Bypass (${activeChannelCount}ch)",
+                isBypassed = true
+            )
+            return
+        }
+
+        // Strict pure bypass: do not keep native AudioEffects attached when Normal mode is active
+        if (!needsEffect) {
+            if (hasActiveEffect()) {
+                val sid = currentSessionId
+                releaseEffectsLocked()
+                currentSessionId = sid
+            }
+            _status.value = SilkEngineStatus(
+                attachedSessionId = currentSessionId,
+                backend = "Original Bypass (Untouched)",
+                isBypassed = true
+            )
+            return
+        }
+
+        // Lazily attach DynamicsProcessing / Fallback only when an enhancement is actually enabled
+        if (!hasActiveEffect()) {
+            val attachedDp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                dpFailedSessionId != currentSessionId
+            ) {
+                tryCreateDynamicsProcessingLocked(currentSessionId)
+            } else {
+                false
+            }
+            if (!attachedDp) {
+                tryCreateFallbackEffectsLocked(currentSessionId)
+            }
         }
 
         val dp = dynamicsProcessing
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dp != null) {
             val ok = applyDynamicsProcessingInPlace(dp, params)
             if (ok) {
-                val bypassState = params.bypass && adaptSoundProfile == null && !loudnessNormalizationEnabled
                 _status.value = SilkEngineStatus(
                     attachedSessionId = currentSessionId,
                     backend = "DynamicsProcessing 10-Band + MBC",
-                    isBypassed = bypassState
+                    isBypassed = false
                 )
                 return
             } else {

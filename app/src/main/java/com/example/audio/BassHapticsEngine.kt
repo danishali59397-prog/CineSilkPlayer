@@ -46,6 +46,7 @@ class BassHapticsEngine(private val context: Context) {
     private var attachedSessionId: Int = 0
     private var currentIntensity: BassHapticsIntensity = BassHapticsIntensity.OFF
     private var isPlaybackActive: Boolean = false
+    private var activeChannelCount: Int = 2
 
     private val _statusLabel = MutableStateFlow("Off")
     val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
@@ -74,12 +75,27 @@ class BassHapticsEngine(private val context: Context) {
     }
 
     @Synchronized
+    fun setActiveChannelCount(channelCount: Int) {
+        val safe = if (channelCount > 0) channelCount else 2
+        if (activeChannelCount == safe) return
+        activeChannelCount = safe
+        if (safe > 2) {
+            stopVisualizerOnly()
+            if (currentIntensity != BassHapticsIntensity.OFF) {
+                _statusLabel.value = "Bypassed (${safe}ch)"
+            }
+        } else if (isPlaybackActive && currentIntensity != BassHapticsIntensity.OFF && isValidSessionId(attachedSessionId)) {
+            configure(attachedSessionId, currentIntensity)
+        }
+    }
+
+    @Synchronized
     fun setPlaybackActive(active: Boolean) {
         if (isPlaybackActive == active) return
         isPlaybackActive = active
         if (!active) {
             stopVisualizerOnly()
-        } else if (currentIntensity != BassHapticsIntensity.OFF && isValidSessionId(attachedSessionId)) {
+        } else if (currentIntensity != BassHapticsIntensity.OFF && activeChannelCount <= 2 && isValidSessionId(attachedSessionId)) {
             configure(attachedSessionId, currentIntensity)
         }
     }
@@ -90,6 +106,11 @@ class BassHapticsEngine(private val context: Context) {
         if (intensity == BassHapticsIntensity.OFF) {
             stop()
             _statusLabel.value = "Off"
+            return
+        }
+        if (activeChannelCount > 2) {
+            stopVisualizerOnly()
+            _statusLabel.value = "Bypassed (${activeChannelCount}ch)"
             return
         }
         if (!isValidSessionId(sessionId)) {

@@ -1,6 +1,9 @@
 package com.example
 
+import android.app.ActivityManager
 import android.app.Application
+import android.os.Build
+import android.os.Process
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
@@ -20,6 +23,7 @@ import com.example.player.AudioDelayProcessor
 import com.example.player.CineBeamServer
 import com.example.player.PlaybackManager
 import com.example.player.WatchTogetherManager
+import com.example.crash.CrashReporter
 import com.example.update.GitHubUpdateManager
 
 class AppContainer(application: Application) {
@@ -60,7 +64,24 @@ class CineSilkApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        if (isCrashProcess()) return
+        CrashReporter.install(this)
         container = AppContainer(this)
+    }
+
+    private fun isCrashProcess(): Boolean {
+        val name = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                getProcessName()
+            } else {
+                val pid = Process.myPid()
+                val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
+                am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        return name?.endsWith(":crash") == true
     }
 
     override fun newImageLoader(): ImageLoader {

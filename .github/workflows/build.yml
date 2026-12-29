@@ -43,17 +43,12 @@ jobs:
             base64 -d debug.keystore.base64 > debug.keystore
             echo "Decoded committed debug.keystore.base64 for consistent in-place updates."
           else
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=CineSilk Player Debug,O=CineSilk,C=US"
-            echo "Generated fallback debug.keystore (commit debug.keystore.base64 or set DEBUG_KEYSTORE_BASE64 secret)."
+            echo "ERROR: No consistent signing keystore found (expected DEBUG_KEYSTORE_BASE64 secret or committed debug.keystore.base64)."
+            exit 1
           fi
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          echo "Verified consistent signing keystore fingerprint:"
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256:" || true
 
       - name: Grant execute permission for gradlew
         run: |
@@ -73,11 +68,14 @@ jobs:
           fi
 
       - name: Prepare CineSilkPlayer.apk and version.json
+        id: meta
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          VERSION_CODE=$((RUN_NUMBER + 10))
+          VERSION_CODE=$((RUN_NUMBER + 100))
           VERSION_NAME="1.0.${VERSION_CODE}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           cp app/build/outputs/apk/debug/app-debug.apk CineSilkPlayer.apk
           cat > version.json <<EOF
           {
@@ -102,7 +100,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: CineSilk Player v1.0.${{ github.run_number }} (Latest)
+          name: CineSilk Player v${{ steps.meta.outputs.version_name }} (Latest)
           body: |
             Automated signed build of **CineSilk Player** from commit `${{ github.sha }}`.
 

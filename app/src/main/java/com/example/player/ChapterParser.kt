@@ -29,8 +29,8 @@ object ChapterParser {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                     val length = pfd.statSize
                     if (length <= 0L) return@withContext emptyList()
-                    // Scan the header (first 2 MB) and trailer (last 2 MB) where MP4/MKV metadata lives
-                    val chunkSize = 2 * 1024 * 1024
+                    // Scan a bounded header/trailer window so huge MKVs can never spike memory
+                    val chunkSize = 256 * 1024
                     val fis = java.io.FileInputStream(pfd.fileDescriptor)
                     val headBytes = ByteArray(minOf(length, chunkSize.toLong()).toInt())
                     val headRead = fis.read(headBytes)

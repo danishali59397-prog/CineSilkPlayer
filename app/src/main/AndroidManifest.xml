@@ -98,6 +98,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Isolated crash diagnostics screen so uncaught errors display exact stack trace -->
+        <activity
+            android:name=".crash.CrashActivity"
+            android:exported="false"
+            android:process=":crash"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.CineSilk" />
+
         <!-- FileProvider for in-app APK updater and sharing -->
         <provider
             android:name="androidx.core.content.FileProvider"

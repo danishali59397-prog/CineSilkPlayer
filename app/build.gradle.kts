@@ -13,7 +13,7 @@ android {
     applicationId = "com.aistudio.cinesilk.mrxvkd"
     minSdk = 24
     targetSdk = 37
-    val autoVersionCode = (providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull() ?: 0) + 10
+    val autoVersionCode = (providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull() ?: 0) + 100
     versionCode = autoVersionCode
     versionName = "1.0.$autoVersionCode"
 

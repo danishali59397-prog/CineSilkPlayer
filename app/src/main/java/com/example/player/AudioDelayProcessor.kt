@@ -32,78 +32,103 @@ class AudioDelayProcessor : BaseAudioProcessor() {
     fun getDelayMs(): Int = delayMs
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
-            return AudioProcessor.AudioFormat.NOT_SET
+        return try {
+            if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+                inputAudioFormat.channelCount !in 1..2 ||
+                inputAudioFormat.sampleRate <= 0
+            ) {
+                return AudioProcessor.AudioFormat.NOT_SET
+            }
+            bytesPerFrame = inputAudioFormat.bytesPerFrame.coerceAtLeast(2)
+            val maxDelayBytes = ((inputAudioFormat.sampleRate * 0.55).toInt()) * bytesPerFrame
+            ringBuffer = ByteArray(maxDelayBytes.coerceAtLeast(bytesPerFrame * 64))
+            resetBufferState()
+            inputAudioFormat
+        } catch (_: Throwable) {
+            ringBuffer = ByteArray(0)
+            AudioProcessor.AudioFormat.NOT_SET
         }
-        bytesPerFrame = inputAudioFormat.bytesPerFrame.coerceAtLeast(2)
-        val maxDelayBytes = ((inputAudioFormat.sampleRate * 0.55).toInt()) * bytesPerFrame
-        ringBuffer = ByteArray(maxDelayBytes.coerceAtLeast(bytesPerFrame * 64))
-        resetBufferState()
-        return inputAudioFormat
     }
 
     private fun targetDelayBytes(): Int {
-        if (inputAudioFormat.sampleRate <= 0 || delayMs <= 0) return 0
+        if (inputAudioFormat.sampleRate <= 0 || delayMs <= 0 || bytesPerFrame <= 0 || ringBuffer.isEmpty()) return 0
         val frames = ((inputAudioFormat.sampleRate.toLong() * delayMs.toLong()) / 1000L).toInt()
         val bytes = frames * bytesPerFrame
-        return bytes.coerceIn(0, (ringBuffer.size - bytesPerFrame).coerceAtLeast(0))
+        val maxAligned = ((ringBuffer.size - bytesPerFrame).coerceAtLeast(0) / bytesPerFrame) * bytesPerFrame
+        return bytes.coerceIn(0, maxAligned)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
-        val remaining = inputBuffer.remaining()
-        if (remaining == 0) return
+        try {
+            val remaining = inputBuffer.remaining()
+            if (remaining <= 0) return
 
-        val desiredDelay = targetDelayBytes()
-        if (desiredDelay != configuredDelayBytes) {
-            configuredDelayBytes = desiredDelay
-            if (desiredDelay == 0) {
-                resetBufferState()
-            } else {
-                // Clamp buffered samples cleanly when slider moves
-                if (filled > desiredDelay) {
+            val desiredDelay = targetDelayBytes()
+            if (desiredDelay != configuredDelayBytes) {
+                configuredDelayBytes = desiredDelay
+                if (desiredDelay == 0) {
+                    resetBufferState()
+                } else if (ringBuffer.isNotEmpty() && filled > desiredDelay) {
                     val skip = filled - desiredDelay
                     readPos = (readPos + skip) % ringBuffer.size
                     filled = desiredDelay
                 }
             }
-        }
 
-        if (configuredDelayBytes == 0 || ringBuffer.isEmpty()) {
+            if (configuredDelayBytes == 0 || ringBuffer.isEmpty()) {
+                val out = replaceOutputBuffer(remaining)
+                out.put(inputBuffer)
+                out.flip()
+                return
+            }
+
             val out = replaceOutputBuffer(remaining)
-            out.put(inputBuffer)
+            val temp = ByteArray(remaining)
+            inputBuffer.get(temp)
+
+            val bufSize = ringBuffer.size
+            for (i in 0 until remaining) {
+                ringBuffer[writePos] = temp[i]
+                writePos = (writePos + 1) % bufSize
+                if (filled < bufSize) {
+                    filled++
+                }
+
+                if (filled > configuredDelayBytes) {
+                    out.put(ringBuffer[readPos])
+                    readPos = (readPos + 1) % bufSize
+                    filled--
+                } else {
+                    out.put(0.toByte())
+                }
+            }
             out.flip()
-            return
-        }
-
-        val out = replaceOutputBuffer(remaining)
-        val temp = ByteArray(remaining)
-        inputBuffer.get(temp)
-
-        for (i in 0 until remaining) {
-            // Write incoming sample byte
-            ringBuffer[writePos] = temp[i]
-            writePos = (writePos + 1) % ringBuffer.size
-            if (filled < ringBuffer.size) {
-                filled++
-            }
-
-            if (filled > configuredDelayBytes) {
-                out.put(ringBuffer[readPos])
-                readPos = (readPos + 1) % ringBuffer.size
-                filled--
-            } else {
-                out.put(0.toByte())
+        } catch (_: Throwable) {
+            try {
+                resetBufferState()
+                val rem = inputBuffer.remaining()
+                if (rem > 0) {
+                    val out = replaceOutputBuffer(rem)
+                    out.put(inputBuffer)
+                    out.flip()
+                }
+            } catch (_: Throwable) {
             }
         }
-        out.flip()
     }
 
     override fun onFlush() {
-        resetBufferState()
+        try {
+            resetBufferState()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onReset() {
-        resetBufferState()
+        try {
+            resetBufferState()
+        } catch (_: Throwable) {
+        }
         ringBuffer = ByteArray(0)
     }
 

@@ -114,9 +114,12 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val currentPlayer = mediaSession?.player
-        if (currentPlayer == null || !currentPlayer.playWhenReady || currentPlayer.mediaItemCount == 0) {
-            stopSelf()
+        try {
+            val currentPlayer = mediaSession?.player
+            if (currentPlayer == null || !currentPlayer.playWhenReady || currentPlayer.mediaItemCount == 0) {
+                stopSelf()
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -125,16 +128,22 @@ class PlaybackService : MediaSessionService() {
             try { unregisterReceiver(becomingNoisyReceiver) } catch (_: Throwable) {}
             receiverRegistered = false
         }
-        val app = application as? CineSilkApplication
-        app?.container?.let { c ->
-            c.playbackManager.detachPlayer()
-            c.silkAudioEngine.releaseEffects()
-            c.spatialController.release()
-            c.bassHapticsEngine.stop()
+        try {
+            val app = application as? CineSilkApplication
+            app?.container?.let { c ->
+                c.playbackManager.detachPlayer()
+                c.silkAudioEngine.releaseEffects()
+                c.spatialController.release()
+                c.bassHapticsEngine.stop()
+            }
+        } catch (_: Throwable) {
         }
-        mediaSession?.run {
-            player.release()
-            release()
+        try {
+            mediaSession?.run {
+                player.release()
+                release()
+            }
+        } catch (_: Throwable) {
         }
         mediaSession = null
         super.onDestroy()

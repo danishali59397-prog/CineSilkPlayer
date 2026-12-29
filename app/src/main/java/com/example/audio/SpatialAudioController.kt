@@ -34,24 +34,44 @@ class SpatialAudioController(private val context: Context) {
     @Volatile
     private var isEnabled: Boolean = false
 
+    @Volatile
+    private var activeChannelCount: Int = 2
+
     private val _status = MutableStateFlow(SpatialStatus())
     val status: StateFlow<SpatialStatus> = _status.asStateFlow()
 
+    fun setActiveChannelCount(channelCount: Int) {
+        val safe = if (channelCount > 0) channelCount else 2
+        if (activeChannelCount == safe) return
+        activeChannelCount = safe
+        try {
+            executor.execute {
+                synchronized(lock) {
+                    applyLocked(isEnabled)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     fun attach(audioSessionId: Int, enabled: Boolean) {
         isEnabled = enabled
-        executor.execute {
-            synchronized(lock) {
-                if (!isValidSessionId(audioSessionId)) {
-                    releaseLocked()
-                    _status.value = SpatialStatus(false, if (enabled) "Standby" else "Off")
-                    return@execute
+        try {
+            executor.execute {
+                synchronized(lock) {
+                    if (!isValidSessionId(audioSessionId)) {
+                        releaseLocked()
+                        _status.value = SpatialStatus(false, if (enabled) "Standby" else "Off")
+                        return@execute
+                    }
+                    if (currentSessionId != audioSessionId) {
+                        releaseLocked()
+                        currentSessionId = audioSessionId
+                    }
+                    applyLocked(enabled)
                 }
-                if (currentSessionId != audioSessionId) {
-                    releaseLocked()
-                    currentSessionId = audioSessionId
-                }
-                applyLocked(enabled)
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -60,10 +80,13 @@ class SpatialAudioController(private val context: Context) {
             return
         }
         isEnabled = enabled
-        executor.execute {
-            synchronized(lock) {
-                applyLocked(enabled)
+        try {
+            executor.execute {
+                synchronized(lock) {
+                    applyLocked(enabled)
+                }
             }
+        } catch (_: Throwable) {
         }
     }
 
@@ -74,6 +97,15 @@ class SpatialAudioController(private val context: Context) {
             } catch (_: Throwable) {
             }
             _status.value = SpatialStatus(enabled = false, backend = "Off")
+            return
+        }
+
+        if (activeChannelCount > 2) {
+            try {
+                virtualizer?.enabled = false
+            } catch (_: Throwable) {
+            }
+            _status.value = SpatialStatus(enabled = false, backend = "Bypassed (${activeChannelCount}ch)")
             return
         }
 
@@ -123,7 +155,13 @@ class SpatialAudioController(private val context: Context) {
     }
 
     fun release() {
-        executor.execute {
+        try {
+            executor.execute {
+                synchronized(lock) {
+                    releaseLocked()
+                }
+            }
+        } catch (_: Throwable) {
             synchronized(lock) {
                 releaseLocked()
             }

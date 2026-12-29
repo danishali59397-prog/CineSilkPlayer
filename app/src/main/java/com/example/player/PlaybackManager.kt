@@ -33,6 +33,8 @@ import com.example.data.db.PlaybackProgressEntity
 import com.example.data.db.VideoProfileEntity
 import com.example.data.media.PlayableMedia
 import com.example.data.prefs.UserPreferencesRepository
+import android.util.Log
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,7 +63,10 @@ class PlaybackManager(
     val audioDelayProcessor: AudioDelayProcessor,
     val bluetoothMonitor: BluetoothAudioMonitor
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.w("PlaybackManager", "Caught background playback coroutine error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + scopeErrorHandler)
 
     private var player: ExoPlayer? = null
     private val _playerRef = MutableStateFlow<ExoPlayer?>(null)
@@ -127,99 +132,123 @@ class PlaybackManager(
 
     private val playerListener = object : Player.Listener {
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
-            if (isValidAudioSessionId(audioSessionId)) {
-                silkAudioEngine.attachToSession(audioSessionId, _dspConfig.value)
-                spatialController.attach(audioSessionId, spatializerEnabled)
-                bassHapticsEngine.configure(audioSessionId, bassHapticsIntensity)
-                bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
-            } else {
-                bassHapticsEngine.setPlaybackActive(false)
+            try {
+                if (isValidAudioSessionId(audioSessionId)) {
+                    val ch = player?.audioFormat?.channelCount?.takeIf { it > 0 } ?: 2
+                    silkAudioEngine.setActiveChannelCount(ch)
+                    spatialController.setActiveChannelCount(ch)
+                    bassHapticsEngine.setActiveChannelCount(ch)
+                    silkAudioEngine.attachToSession(audioSessionId, _dspConfig.value)
+                    spatialController.attach(audioSessionId, spatializerEnabled)
+                    bassHapticsEngine.configure(audioSessionId, bassHapticsIntensity)
+                    bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
+                } else {
+                    bassHapticsEngine.setPlaybackActive(false)
+                }
+                _uiState.update { it.copy(audioSessionId = audioSessionId) }
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "onAudioSessionIdChanged error", t)
             }
-            _uiState.update { it.copy(audioSessionId = audioSessionId) }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
-            val rate = player?.videoFormat?.frameRate?.takeIf { it > 0f } ?: 0f
-            _uiState.update { it.copy(videoFrameRate = rate) }
+            try {
+                val rate = player?.videoFormat?.frameRate?.takeIf { it > 0f } ?: 0f
+                _uiState.update { it.copy(videoFrameRate = rate) }
+            } catch (_: Throwable) {
+            }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _uiState.update { it.copy(isPlaying = isPlaying) }
-            bassHapticsEngine.setPlaybackActive(isPlaying)
-            if (isPlaying) {
-                liveReconnectAttempts = 0
-                startProgressLoop()
-            } else {
-                progressJob?.cancel()
-                progressJob = null
-                saveCurrentProgress()
+            try {
+                _uiState.update { it.copy(isPlaying = isPlaying) }
+                bassHapticsEngine.setPlaybackActive(isPlaying)
+                if (isPlaying) {
+                    liveReconnectAttempts = 0
+                    startProgressLoop()
+                } else {
+                    progressJob?.cancel()
+                    progressJob = null
+                    saveCurrentProgress()
+                }
+                watchTogetherManager.sendLocalAction(
+                    if (isPlaying) WatchSyncAction.PLAY else WatchSyncAction.PAUSE,
+                    player?.currentPosition ?: _uiState.value.currentPositionMs,
+                    isPlaying
+                )
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "onIsPlayingChanged error", t)
             }
-            watchTogetherManager.sendLocalAction(
-                if (isPlaying) WatchSyncAction.PLAY else WatchSyncAction.PAUSE,
-                player?.currentPosition ?: _uiState.value.currentPositionMs,
-                isPlaying
-            )
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            val buffering = playbackState == Player.STATE_BUFFERING
-            val ended = playbackState == Player.STATE_ENDED
-            val dur = player?.duration?.takeIf { d -> d > 0L } ?: _uiState.value.durationMs
-            val rate = player?.videoFormat?.frameRate?.takeIf { it > 0f } ?: _uiState.value.videoFrameRate
-            _uiState.update {
-                it.copy(
-                    isBuffering = buffering,
-                    isEnded = ended,
-                    durationMs = dur,
-                    videoFrameRate = rate
-                )
-            }
-            if (playbackState == Player.STATE_READY) {
-                currentMedia?.let { media ->
-                    if (media.isVideo && _uiState.value.chapters.isEmpty() && dur > 0L) {
-                        scope.launch {
-                            val parsed = ChapterParser.extractChapters(context, media.uri, dur)
-                            if (parsed.isNotEmpty()) {
-                                _uiState.update { it.copy(chapters = parsed) }
-                            }
-                        }
-                    }
+            try {
+                val buffering = playbackState == Player.STATE_BUFFERING
+                val ended = playbackState == Player.STATE_ENDED
+                val dur = player?.duration?.takeIf { d -> d > 0L } ?: _uiState.value.durationMs
+                val rate = player?.videoFormat?.frameRate?.takeIf { it > 0f } ?: _uiState.value.videoFrameRate
+                _uiState.update {
+                    it.copy(
+                        isBuffering = buffering,
+                        isEnded = ended,
+                        durationMs = dur,
+                        videoFrameRate = rate
+                    )
                 }
-            }
-            if (ended) {
-                progressJob?.cancel()
-                progressJob = null
-                bassHapticsEngine.setPlaybackActive(false)
-                saveCurrentProgress(markCompleted = true)
-                maybeStartNextEpisodeCountdown()
+                if (playbackState == Player.STATE_READY) {
+                    val ch = player?.audioFormat?.channelCount?.takeIf { it > 0 } ?: 2
+                    silkAudioEngine.setActiveChannelCount(ch)
+                    spatialController.setActiveChannelCount(ch)
+                    bassHapticsEngine.setActiveChannelCount(ch)
+                }
+                if (ended) {
+                    progressJob?.cancel()
+                    progressJob = null
+                    bassHapticsEngine.setPlaybackActive(false)
+                    saveCurrentProgress(markCompleted = true)
+                    maybeStartNextEpisodeCountdown()
+                }
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "onPlaybackStateChanged error", t)
             }
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            refreshTracks(tracks)
+            try {
+                refreshTracks(tracks)
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "onTracksChanged error", t)
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            val media = currentMedia
-            if (media != null && media.isStream && liveReconnectAttempts < 3) {
-                liveReconnectAttempts++
-                val attempt = liveReconnectAttempts
-                _uiState.update { it.copy(isBuffering = true, liveReconnectAttempt = attempt, errorMessage = null) }
-                liveRetryJob?.cancel()
-                liveRetryJob = scope.launch {
-                    delay(1800L * attempt)
-                    val p = player ?: return@launch
-                    p.prepare()
-                    p.playWhenReady = true
+            try {
+                val media = currentMedia
+                if (media != null && media.isStream && liveReconnectAttempts < 3) {
+                    liveReconnectAttempts++
+                    val attempt = liveReconnectAttempts
+                    _uiState.update { it.copy(isBuffering = true, liveReconnectAttempt = attempt, errorMessage = null) }
+                    liveRetryJob?.cancel()
+                    liveRetryJob = scope.launch {
+                        try {
+                            delay(1800L * attempt)
+                            val p = player ?: return@launch
+                            p.prepare()
+                            p.playWhenReady = true
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    return
                 }
-                return
-            }
-            _uiState.update {
-                it.copy(
-                    isBuffering = false,
-                    liveReconnectAttempt = 0,
-                    errorMessage = "Playback error: ${error.errorCodeName.replace('_', ' ').lowercase().replaceFirstChar { c -> c.uppercase() }}"
-                )
+                _uiState.update {
+                    it.copy(
+                        isBuffering = false,
+                        liveReconnectAttempt = 0,
+                        errorMessage = "Playback error: ${error.errorCodeName.replace('_', ' ').lowercase().replaceFirstChar { c -> c.uppercase() }}"
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "onPlayerError handler failed", t)
             }
         }
     }
@@ -228,60 +257,81 @@ class PlaybackManager(
         bluetoothMonitor.start()
         scope.launch {
             prefs.silkDspConfig.collect { saved ->
-                if (saved != _dspConfig.value) {
-                    _dspConfig.value = saved
-                    audioDelayProcessor.setDelayMs(saved.audioDelayMs)
-                    silkAudioEngine.applyConfig(saved)
+                try {
+                    if (saved != _dspConfig.value) {
+                        _dspConfig.value = saved
+                        audioDelayProcessor.setDelayMs(saved.audioDelayMs)
+                        silkAudioEngine.applyConfig(saved)
+                    }
+                } catch (t: Throwable) {
+                    Log.w("PlaybackManager", "silkDspConfig collect error", t)
                 }
             }
         }
         scope.launch {
             prefs.playerPreferences.collect { p ->
-                subtitleDelayMs = p.subtitleStyle.delayMs
-                spatializerEnabled = p.spatializerEnabled
-                btLatencyMapJson = p.btLatencyMapJson
-                adaptSoundEnabled = p.adaptSoundEnabled
-                adaptSoundEncoded = p.adaptSoundProfilesEncoded
-                bassHapticsIntensity = p.bassHapticsIntensity
-                skipSilenceEnabled = p.skipSilenceEnabled
-                crossfadeSeconds = p.crossfadeSeconds
-                loudnessNormEnabled = p.loudnessNormalizationEnabled
-                autoMatchSubtitles = p.autoMatchSubtitles
-                holdSpeedMultiplier = p.holdSpeedMultiplier
+                try {
+                    subtitleDelayMs = p.subtitleStyle.delayMs
+                    spatializerEnabled = p.spatializerEnabled
+                    btLatencyMapJson = p.btLatencyMapJson
+                    adaptSoundEnabled = p.adaptSoundEnabled
+                    adaptSoundEncoded = p.adaptSoundProfilesEncoded
+                    bassHapticsIntensity = p.bassHapticsIntensity
+                    skipSilenceEnabled = p.skipSilenceEnabled
+                    crossfadeSeconds = p.crossfadeSeconds
+                    loudnessNormEnabled = p.loudnessNormalizationEnabled
+                    autoMatchSubtitles = p.autoMatchSubtitles
+                    holdSpeedMultiplier = p.holdSpeedMultiplier
 
-                spatialController.setEnabled(p.spatializerEnabled)
-                silkAudioEngine.setLoudnessNormalization(p.loudnessNormalizationEnabled)
-                applyAdaptSoundForRoute(bluetoothMonitor.currentRoute.value)
-                player?.skipSilenceEnabled = p.skipSilenceEnabled
-                val sid = _uiState.value.audioSessionId
-                if (isValidAudioSessionId(sid)) {
-                    bassHapticsEngine.configure(sid, p.bassHapticsIntensity)
-                    bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
-                } else {
-                    bassHapticsEngine.setPlaybackActive(false)
-                }
+                    spatialController.setEnabled(p.spatializerEnabled)
+                    silkAudioEngine.setLoudnessNormalization(p.loudnessNormalizationEnabled)
+                    applyAdaptSoundForRoute(bluetoothMonitor.currentRoute.value)
+                    try {
+                        player?.skipSilenceEnabled = p.skipSilenceEnabled
+                    } catch (_: Throwable) {
+                    }
+                    val sid = _uiState.value.audioSessionId
+                    if (isValidAudioSessionId(sid)) {
+                        bassHapticsEngine.configure(sid, p.bassHapticsIntensity)
+                        bassHapticsEngine.setPlaybackActive(player?.isPlaying == true)
+                    } else {
+                        bassHapticsEngine.setPlaybackActive(false)
+                    }
 
-                if (p.ambientKnockAlertEnabled && ambientKnockDetector.hasMicPermission()) {
-                    ambientKnockDetector.start()
-                } else {
-                    ambientKnockDetector.stop()
+                    if (p.ambientKnockAlertEnabled && ambientKnockDetector.hasMicPermission()) {
+                        ambientKnockDetector.start()
+                    } else {
+                        ambientKnockDetector.stop()
+                    }
+                    updateActiveCues(_uiState.value.currentPositionMs)
+                } catch (t: Throwable) {
+                    Log.w("PlaybackManager", "playerPreferences collect error", t)
                 }
-                updateActiveCues(_uiState.value.currentPositionMs)
             }
         }
         scope.launch {
             bluetoothMonitor.currentRoute.collect { route ->
-                handleAudioRouteChanged(route)
+                try {
+                    handleAudioRouteChanged(route)
+                } catch (t: Throwable) {
+                    Log.w("PlaybackManager", "audioRoute collect error", t)
+                }
             }
         }
         scope.launch {
             ambientKnockDetector.knockEvents.collect {
-                triggerKnockAlertPulse()
+                try {
+                    triggerKnockAlertPulse()
+                } catch (_: Throwable) {
+                }
             }
         }
         scope.launch {
             watchTogetherManager.incomingPackets.collect { pkt ->
-                handleWatchTogetherPacket(pkt)
+                try {
+                    handleWatchTogetherPacket(pkt)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -396,9 +446,13 @@ class PlaybackManager(
         exoPlayer.addListener(playerListener)
         _playerRef.value = exoPlayer
 
-        val sid = exoPlayer.audioSessionId
-        exoPlayer.skipSilenceEnabled = skipSilenceEnabled
+        val sid = try { exoPlayer.audioSessionId } catch (_: Throwable) { C.AUDIO_SESSION_ID_UNSET }
+        try { exoPlayer.skipSilenceEnabled = skipSilenceEnabled } catch (_: Throwable) {}
         if (isValidAudioSessionId(sid)) {
+            val ch = try { exoPlayer.audioFormat?.channelCount?.takeIf { it > 0 } ?: 2 } catch (_: Throwable) { 2 }
+            silkAudioEngine.setActiveChannelCount(ch)
+            spatialController.setActiveChannelCount(ch)
+            bassHapticsEngine.setActiveChannelCount(ch)
             silkAudioEngine.attachToSession(sid, _dspConfig.value)
             spatialController.attach(sid, spatializerEnabled)
             bassHapticsEngine.configure(sid, bassHapticsIntensity)
@@ -568,42 +622,60 @@ class PlaybackManager(
         }
 
         scope.launch {
-            val resumePos = if (media.resumePositionMs > 0L) {
-                media.resumePositionMs
-            } else {
-                dao.getProgress(media.uri.toString())?.positionMs ?: 0L
-            }
-
-            // Restore Per-Video Audio & Playback Profile Memory when saved
-            val savedProfile = dao.getVideoProfile(media.uri.toString())
-            if (savedProfile != null) {
-                val restoredPreset = AudioPreset.fromId(savedProfile.presetId)
-                val restoredCfg = SilkDspCurveCalculator.presetDefaults(restoredPreset).copy(
-                    volumeBoostPercent = savedProfile.volumeBoostPercent.coerceIn(100, 200),
-                    audioDelayMs = _dspConfig.value.audioDelayMs,
-                    btAutoSwitchEnabled = _dspConfig.value.btAutoSwitchEnabled,
-                    btPreferredPreset = _dspConfig.value.btPreferredPreset
-                )
-                _dspConfig.value = restoredCfg
-                silkAudioEngine.applyConfig(restoredCfg)
-                p.setPlaybackSpeed(savedProfile.playbackSpeed.coerceIn(0.25f, 3.0f))
-                _uiState.update { it.copy(playbackSpeed = savedProfile.playbackSpeed.coerceIn(0.25f, 3.0f)) }
-                if (savedProfile.preferredAudioLang.isNotBlank()) {
-                    lastSelectedAudioLang = savedProfile.preferredAudioLang
-                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                        .setPreferredAudioLanguage(savedProfile.preferredAudioLang)
-                        .build()
+            try {
+                val resumePos = if (media.resumePositionMs > 0L) {
+                    media.resumePositionMs
+                } else {
+                    dao.getProgress(media.uri.toString())?.positionMs ?: 0L
                 }
-                val curStyle = prefs.playerPreferences.first().subtitleStyle
-                if (curStyle.delayMs != savedProfile.subtitleDelayMs) {
-                    prefs.saveSubtitleStyle(curStyle.copy(delayMs = savedProfile.subtitleDelayMs))
+
+                // Restore Per-Video Audio & Playback Profile Memory when saved
+                val savedProfile = dao.getVideoProfile(media.uri.toString())
+                if (savedProfile != null) {
+                    val restoredPreset = AudioPreset.fromId(savedProfile.presetId)
+                    val restoredCfg = SilkDspCurveCalculator.presetDefaults(restoredPreset).copy(
+                        volumeBoostPercent = savedProfile.volumeBoostPercent.coerceIn(100, 200),
+                        audioDelayMs = _dspConfig.value.audioDelayMs,
+                        btAutoSwitchEnabled = _dspConfig.value.btAutoSwitchEnabled,
+                        btPreferredPreset = _dspConfig.value.btPreferredPreset
+                    )
+                    _dspConfig.value = restoredCfg
+                    silkAudioEngine.applyConfig(restoredCfg)
+                    try {
+                        p.setPlaybackSpeed(savedProfile.playbackSpeed.coerceIn(0.25f, 3.0f))
+                    } catch (_: Throwable) {
+                    }
+                    _uiState.update { it.copy(playbackSpeed = savedProfile.playbackSpeed.coerceIn(0.25f, 3.0f)) }
+                    if (savedProfile.preferredAudioLang.isNotBlank()) {
+                        lastSelectedAudioLang = savedProfile.preferredAudioLang
+                        try {
+                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                                .setPreferredAudioLanguage(savedProfile.preferredAudioLang)
+                                .build()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    val curStyle = prefs.playerPreferences.first().subtitleStyle
+                    if (curStyle.delayMs != savedProfile.subtitleDelayMs) {
+                        prefs.saveSubtitleStyle(curStyle.copy(delayMs = savedProfile.subtitleDelayMs))
+                    }
+                }
+
+                if (player === p) {
+                    p.setMediaItem(mediaItemBuilder.build(), if (media.isStream) 0L else resumePos)
+                    p.prepare()
+                    p.playWhenReady = true
+                    startProgressLoop()
+                }
+            } catch (t: Throwable) {
+                Log.w("PlaybackManager", "playMediaInternal prepare error", t)
+                _uiState.update {
+                    it.copy(
+                        isBuffering = false,
+                        errorMessage = "Could not start playback: ${t.localizedMessage ?: "Unknown error"}"
+                    )
                 }
             }
-
-            p.setMediaItem(mediaItemBuilder.build(), if (media.isStream) 0L else resumePos)
-            p.prepare()
-            p.playWhenReady = true
-            startProgressLoop()
         }
     }
 
@@ -818,36 +890,58 @@ class PlaybackManager(
 
     fun selectAudioTrack(option: TrackOption) {
         val p = player ?: return
-        val group = p.currentTracks.groups.getOrNull(option.groupIndex) ?: return
-        lastSelectedAudioLang = option.language
-        val builder = p.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-        p.trackSelectionParameters = builder.build()
-        saveCurrentVideoProfile()
+        try {
+            val groups = p.currentTracks.groups
+            val group = groups.getOrNull(option.groupIndex) ?: return
+            if (group.type != C.TRACK_TYPE_AUDIO) return
+            if (option.trackIndex !in 0 until group.length) return
+
+            val fmt = try { group.getTrackFormat(option.trackIndex) } catch (_: Throwable) { null }
+            val chCount = fmt?.channelCount?.takeIf { it > 0 } ?: 2
+            // Pre-emptively notify DSP / Spatializer / BassHaptics BEFORE switching to 5.1/multichannel
+            silkAudioEngine.setActiveChannelCount(chCount)
+            spatialController.setActiveChannelCount(chCount)
+            bassHapticsEngine.setActiveChannelCount(chCount)
+
+            lastSelectedAudioLang = option.language
+            val builder = p.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            p.trackSelectionParameters = builder.build()
+            saveCurrentVideoProfile()
+        } catch (t: Throwable) {
+            Log.w("PlaybackManager", "selectAudioTrack failed safely", t)
+            _uiState.update { it.copy(errorMessage = "Could not switch audio track safely.") }
+        }
     }
 
     fun selectSubtitleTrack(option: TrackOption) {
         val p = player ?: return
-        if (option.isOffOption) {
-            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
-            _uiState.update {
-                it.copy(
-                    externalSubtitleCues = emptyList(),
-                    externalSubtitleName = null,
-                    activeCueText = ""
-                )
+        try {
+            if (option.isOffOption) {
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                _uiState.update {
+                    it.copy(
+                        externalSubtitleCues = emptyList(),
+                        externalSubtitleName = null,
+                        activeCueText = ""
+                    )
+                }
+                return
             }
-            return
+            val group = p.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            if (group.type != C.TRACK_TYPE_TEXT) return
+            if (option.trackIndex !in 0 until group.length) return
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                .build()
+            _uiState.update { it.copy(externalSubtitleCues = emptyList(), externalSubtitleName = null, activeCueText = "") }
+        } catch (t: Throwable) {
+            Log.w("PlaybackManager", "selectSubtitleTrack failed safely", t)
         }
-        val group = p.currentTracks.groups.getOrNull(option.groupIndex) ?: return
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
-            .build()
-        _uiState.update { it.copy(externalSubtitleCues = emptyList(), externalSubtitleName = null, activeCueText = "") }
     }
 
     fun loadExternalSubtitle(uri: Uri, isSecondary: Boolean = false) {
@@ -967,41 +1061,55 @@ class PlaybackManager(
     }
 
     private fun refreshTracks(tracks: Tracks) {
-        val audioList = mutableListOf<TrackOption>()
-        val subList = mutableListOf(
-            TrackOption(
-                groupIndex = -1,
-                trackIndex = -1,
-                label = "Off",
-                language = "",
-                isSelected = tracks.groups.none { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
-                    _uiState.value.externalSubtitleCues.isEmpty(),
-                isOffOption = true
+        try {
+            val audioList = mutableListOf<TrackOption>()
+            val subList = mutableListOf(
+                TrackOption(
+                    groupIndex = -1,
+                    trackIndex = -1,
+                    label = "Off",
+                    language = "",
+                    isSelected = tracks.groups.none { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
+                        _uiState.value.externalSubtitleCues.isEmpty(),
+                    isOffOption = true
+                )
             )
-        )
 
-        tracks.groups.forEachIndexed { gIdx, group ->
-            for (tIdx in 0 until group.length) {
-                val fmt = group.getTrackFormat(tIdx)
-                val lang = fmt.language?.uppercase().orEmpty()
-                val label = fmt.label?.takeIf { it.isNotBlank() }
-                    ?: listOfNotNull(
-                        lang.takeIf { it.isNotBlank() },
-                        if (group.type == C.TRACK_TYPE_AUDIO && fmt.channelCount > 0) "${fmt.channelCount}ch" else null,
-                        fmt.sampleMimeType?.substringAfterLast('/')?.uppercase()
-                    ).joinToString(" • ").ifBlank { "Track ${tIdx + 1}" }
+            var activeAudioChannels = 0
+            tracks.groups.forEachIndexed { gIdx, group ->
+                for (tIdx in 0 until group.length) {
+                    val fmt = try { group.getTrackFormat(tIdx) } catch (_: Throwable) { continue }
+                    val selected = try { group.isTrackSelected(tIdx) } catch (_: Throwable) { false }
+                    val lang = fmt.language?.uppercase().orEmpty()
+                    val label = fmt.label?.takeIf { it.isNotBlank() }
+                        ?: listOfNotNull(
+                            lang.takeIf { it.isNotBlank() },
+                            if (group.type == C.TRACK_TYPE_AUDIO && fmt.channelCount > 0) "${fmt.channelCount}ch" else null,
+                            fmt.sampleMimeType?.substringAfterLast('/')?.uppercase()
+                        ).joinToString(" • ").ifBlank { "Track ${tIdx + 1}" }
 
-                when (group.type) {
-                    C.TRACK_TYPE_AUDIO -> audioList.add(
-                        TrackOption(gIdx, tIdx, label, lang, group.isTrackSelected(tIdx))
-                    )
-                    C.TRACK_TYPE_TEXT -> subList.add(
-                        TrackOption(gIdx, tIdx, label, lang, group.isTrackSelected(tIdx))
-                    )
+                    when (group.type) {
+                        C.TRACK_TYPE_AUDIO -> {
+                            if (selected && fmt.channelCount > 0) {
+                                activeAudioChannels = fmt.channelCount
+                            }
+                            audioList.add(TrackOption(gIdx, tIdx, label, lang, selected))
+                        }
+                        C.TRACK_TYPE_TEXT -> subList.add(
+                            TrackOption(gIdx, tIdx, label, lang, selected)
+                        )
+                    }
                 }
             }
+            if (activeAudioChannels > 0) {
+                silkAudioEngine.setActiveChannelCount(activeAudioChannels)
+                spatialController.setActiveChannelCount(activeAudioChannels)
+                bassHapticsEngine.setActiveChannelCount(activeAudioChannels)
+            }
+            _uiState.update { it.copy(audioTracks = audioList, subtitleTracks = subList) }
+        } catch (t: Throwable) {
+            Log.w("PlaybackManager", "refreshTracks error", t)
         }
-        _uiState.update { it.copy(audioTracks = audioList, subtitleTracks = subList) }
     }
 
     private fun startProgressLoop() {
@@ -1009,54 +1117,64 @@ class PlaybackManager(
         progressJob = scope.launch {
             while (true) {
                 val p = player ?: break
-                if (!p.isPlaying && p.playbackState != Player.STATE_BUFFERING) break
-
-                val pos = p.currentPosition.coerceAtLeast(0L)
-                val dur = p.duration.takeIf { it > 0L } ?: 0L
-                val buf = p.bufferedPosition.coerceAtLeast(0L)
-
-                // A-B Repeat Loop enforcement
-                val stateSnap = _uiState.value
-                val a = stateSnap.abStartMs
-                val b = stateSnap.abEndMs
-                if (a != null && b != null && b > a && pos >= b && p.isPlaying) {
-                    p.seekTo(a)
+                val stillActive = try {
+                    p.isPlaying || p.playbackState == Player.STATE_BUFFERING
+                } catch (_: Throwable) {
+                    false
                 }
+                if (!stillActive) break
 
-                // Smooth Track Crossfade fade-out for audio tracks
-                if (!stateSnap.isVideo && crossfadeSeconds > 0 && dur > 0L && p.isPlaying) {
-                    val remainingMs = dur - pos
-                    val crossMs = crossfadeSeconds * 1000L
-                    if (remainingMs in 1..crossMs) {
-                        val fadeRatio = (remainingMs.toFloat() / crossMs.toFloat()).coerceIn(0.08f, 1f)
-                        p.volume = fadeRatio
-                        if (remainingMs < 320L && currentQueueIndex < currentQueue.lastIndex) {
-                            playNext()
-                            break
+                try {
+                    val pos = p.currentPosition.coerceAtLeast(0L)
+                    val dur = p.duration.takeIf { it > 0L } ?: 0L
+                    val buf = p.bufferedPosition.coerceAtLeast(0L)
+
+                    val stateSnap = _uiState.value
+                    val a = stateSnap.abStartMs
+                    val b = stateSnap.abEndMs
+                    if (a != null && b != null && b > a && pos >= b && p.isPlaying) {
+                        p.seekTo(a)
+                    }
+
+                    if (!stateSnap.isVideo && crossfadeSeconds > 0 && dur > 0L && p.isPlaying) {
+                        val remainingMs = dur - pos
+                        val crossMs = crossfadeSeconds * 1000L
+                        if (remainingMs in 1..crossMs) {
+                            val fadeRatio = (remainingMs.toFloat() / crossMs.toFloat()).coerceIn(0.08f, 1f)
+                            p.volume = fadeRatio
+                            if (remainingMs < 320L && currentQueueIndex < currentQueue.lastIndex) {
+                                playNext()
+                                break
+                            }
                         }
                     }
-                }
 
-                _uiState.update {
-                    it.copy(
-                        currentPositionMs = pos,
-                        durationMs = if (dur > 0L) dur else it.durationMs,
-                        bufferedPositionMs = buf
-                    )
+                    _uiState.update {
+                        it.copy(
+                            currentPositionMs = pos,
+                            durationMs = if (dur > 0L) dur else it.durationMs,
+                            bufferedPositionMs = buf
+                        )
+                    }
+                    updateActiveCues(pos)
+                    val now = System.currentTimeMillis()
+                    if (now - lastSavedAtMs > 5000L && p.isPlaying) {
+                        saveCurrentProgress()
+                        lastSavedAtMs = now
+                    }
+                    val needsFasterSync = appInForeground && (
+                        controlsVisible ||
+                            stateSnap.externalSubtitleCues.isNotEmpty() ||
+                            stateSnap.secondarySubtitleCues.isNotEmpty() ||
+                            stateSnap.lyricLines.isNotEmpty()
+                        )
+                    delay(if (needsFasterSync) 500L else 1000L)
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    break
+                } catch (t: Throwable) {
+                    Log.w("PlaybackManager", "progress loop tick error", t)
+                    delay(1000L)
                 }
-                updateActiveCues(pos)
-                val now = System.currentTimeMillis()
-                if (now - lastSavedAtMs > 5000L && p.isPlaying) {
-                    saveCurrentProgress()
-                    lastSavedAtMs = now
-                }
-                val needsFasterSync = appInForeground && (
-                    controlsVisible ||
-                        stateSnap.externalSubtitleCues.isNotEmpty() ||
-                        stateSnap.secondarySubtitleCues.isNotEmpty() ||
-                        stateSnap.lyricLines.isNotEmpty()
-                    )
-                delay(if (needsFasterSync) 500L else 1000L)
             }
         }
     }

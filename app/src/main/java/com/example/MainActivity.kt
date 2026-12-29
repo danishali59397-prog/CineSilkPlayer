@@ -157,8 +157,11 @@ class MainActivity : FragmentActivity() {
             CineSilkTheme {
                 val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
                 LaunchedEffect(isInPipState.value, playbackState.isPlaying) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
-                        updatePipActionsSafe(playbackState.isPlaying)
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPipState.value) {
+                            updatePipActionsSafe(playbackState.isPlaying)
+                        }
+                    } catch (_: Throwable) {
                     }
                 }
                 CineSilkApp(
@@ -430,25 +433,34 @@ private fun CineSilkApp(
 
     // Check existing permissions and silently check GitHub Releases for updates on launch
     LaunchedEffect(Unit) {
-        val vGranted = ContextCompat.checkSelfPermission(context, videoPermName) == PackageManager.PERMISSION_GRANTED
-        val aGranted = ContextCompat.checkSelfPermission(context, audioPermName) == PackageManager.PERMISSION_GRANTED
-        viewModel.setPermissions(vGranted, aGranted)
-        viewModel.checkForUpdates(silent = true)
+        try {
+            val vGranted = ContextCompat.checkSelfPermission(context, videoPermName) == PackageManager.PERMISSION_GRANTED
+            val aGranted = ContextCompat.checkSelfPermission(context, audioPermName) == PackageManager.PERMISSION_GRANTED
+            viewModel.setPermissions(vGranted, aGranted)
+            viewModel.checkForUpdates(silent = true)
+        } catch (_: Throwable) {
+        }
     }
 
     LaunchedEffect(openPlayerEvent) {
-        if (openPlayerEvent) {
-            viewModel.consumeOpenPlayerEvent()
-            if (currentRoute != ROUTE_PLAYER) {
-                navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+        try {
+            if (openPlayerEvent) {
+                viewModel.consumeOpenPlayerEvent()
+                if (currentRoute != ROUTE_PLAYER) {
+                    navController.navigate(ROUTE_PLAYER) { launchSingleTop = true }
+                }
             }
+        } catch (_: Throwable) {
         }
     }
 
     LaunchedEffect(statusMessage) {
-        statusMessage?.let { msg ->
-            snackbarHostState.showSnackbar(msg)
-            viewModel.clearStatusMessage()
+        try {
+            statusMessage?.let { msg ->
+                snackbarHostState.showSnackbar(msg)
+                viewModel.clearStatusMessage()
+            }
+        } catch (_: Throwable) {
         }
     }
 
